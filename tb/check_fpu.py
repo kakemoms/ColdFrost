@@ -274,18 +274,19 @@ def cases(samples, seed):
                 yield "FMOVE", 0, control, ONE, src, 3, fmt, 0
 
 
-def simulate(pipe):
-    binary = BUILD / f"accuracy_{pipe}"
-    trace = BUILD / f"accuracy_{pipe}.txt"
+def simulate(pipe, fast):
+    binary = BUILD / (f"accuracy_{pipe}" + ("_fast" if fast else ""))
+    trace = binary.with_suffix(".txt")
     subprocess.run(["iverilog", "-g2012", "-Wimplicit", "-Irtl/fpu", "-s", "tb_fpu_accuracy",
-                    f"-Ptb_fpu_accuracy.PIPE={pipe}", "-o", binary,
+                    f"-Ptb_fpu_accuracy.PIPE={pipe}", f"-Ptb_fpu_accuracy.CYCLE_ACCURATE={int(not fast)}",
+                    "-o", binary,
                     "rtl/fpu/cf_fpu.sv", "tb/tb_fpu_accuracy.sv"], cwd=ROOT, check=True)
     subprocess.run(["vvp", binary, f"+out={trace}"], cwd=ROOT, check=True, timeout=300)
     return trace.read_text().splitlines()
 
 
-def check(rows, expected, pipe):
-    trace = simulate(pipe)
+def check(rows, expected, pipe, fast):
+    trace = simulate(pipe, fast)
     if len(trace) != len(rows):
         raise RuntimeError(f"incomplete trace: {len(trace)} of {len(rows)}")
     errors = Counter()
@@ -293,7 +294,7 @@ def check(rows, expected, pipe):
     different = 0
     ordinary = {}
     piped = 0
-    failures = BUILD / f"accuracy_{pipe}_failures.txt"
+    failures = BUILD / (f"accuracy_{pipe}" + ("_fast" if fast else "") + "_failures.txt")
     with failures.open("w") as out:
         for i, (row, want, line) in enumerate(zip(rows, expected, trace)):
             name, op, control, dst, src, kind, fmt, _ = row
@@ -313,8 +314,12 @@ def check(rows, expected, pipe):
             piped += int(issued)
             # MCF548x RM Table 6-25 and footnotes 1-3, including FPCR
             # precision overrides, exceptional inputs and FMOVE OUT.
-            target = OPS[name][1] if kind != 3 else 2 + int(bool(control >> 8))
-            if kind:
+            target = 20 if fast and name == "FDIV" else OPS[name][1]
+            if kind == 3:
+                target = 2 + int(not fast and bool(control >> 8))
+            if kind and fast:
+                target += int(fmt == 5)  # standalone double transfer
+            elif kind:
                 target += {0: 4, 1: 0, 4: 4, 5: 1, 6: 4}[fmt]
             if int(latency) != target:
                 different += 1
@@ -328,9 +333,9 @@ def check(rows, expected, pipe):
         raise RuntimeError(f"unexpected pipeline issue count {piped}")
     print(f"PIPE={pipe}: {len(rows)} cases, {piped} pipelined, mismatches {dict(errors)}")
     print("Register cycles, base opcodes, traps disabled. Sample FP0=1+2^-52, FP1=1.5, FPCR=0")
-    print("operation  RM cycles  sample  RTL range    differing samples")
+    print("operation  expected   sample  RTL range    differing samples")
     for name, counts in timings.items():
-        target = OPS[name][1]
+        target = 20 if fast and name == "FDIV" else OPS[name][1]
         total = sum(counts.values())
         misses = total - counts[target]
         print(f"{name:8} {target:8} {ordinary[name]:7} {min(counts):5}-{max(counts):<4}   {misses}/{total}")
@@ -342,7 +347,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=int, default=32, help="random cases per opcode and FPCR mode")
     parser.add_argument("--seed", type=int, default=5485)
-    parser.add_argument("--strict-timing", action="store_true", help="fail on RM cycle differences")
+    parser.add_argument("--fast", action="store_true", help="test the fast V4e and V5e arithmetic schedule")
+    parser.add_argument("--strict-timing", action="store_true", help="fail on differences from the selected schedule")
     args = parser.parse_args()
     if args.samples < 0:
         parser.error("samples must be nonnegative")
@@ -355,9 +361,9 @@ def main():
             reg_src = NAN if kind == 2 else src
             print(f"{op:02x} {control:04x} {dst:016x} {reg_src:016x} "
                   f"{kind:x} {fmt:x} {operand:016x}", file=out)
-    results = [check(rows, expected, pipe) for pipe in (0, 1)]
+    results = [check(rows, expected, pipe, args.fast) for pipe in (0, 1)]
     if any(misses for _, misses in results):
-        print("Timing differences observed against Table 6-25")
+        print("Timing differences observed against the selected schedule")
     if any(errors for errors, _ in results):
         raise SystemExit("FPU numerical mismatch; see tb/build/accuracy_*_failures.txt")
     print("PASS V4e FPU register results, conversions, FPSR and exception vectors")
