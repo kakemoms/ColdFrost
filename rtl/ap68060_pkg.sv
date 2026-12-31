@@ -6,6 +6,16 @@
 
 package ap68060_pkg;
 
+// MCF548x RM 5.2.3.10 and 7.10.2. S selects the address space;
+// SP and W are checked after selecting the highest-priority match.
+function automatic logic cf_acr_hit(input logic [31:0] acr, addr, input logic supervisor);
+    logic [11:0] delta;
+    delta = addr[31:20] ^ acr[31:20];
+    cf_acr_hit = acr[15] && (acr[14] || acr[13] == supervisor) &&
+        (acr[10] ? (delta[11:4] == 0 && (delta[3:0] & ~acr[19:16]) == 0)
+                 : ((delta[11:4] & ~acr[23:16]) == 0));
+endfunction
+
 //--------------------------------------------------------------------------
 // Register numbers (5 bits).  A7 never appears here: the decoder maps it
 // to USP or ISP from the S bit current at decode time (the 68060 has one

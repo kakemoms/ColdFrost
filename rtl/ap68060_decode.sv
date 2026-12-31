@@ -49,6 +49,7 @@ module ap68060_decode
 	input  logic        q_odd,
 	input  logic        allow_pair,
 	input  logic        smode,
+	input  logic        fpu_disabled,
 
 	output logic  [2:0] consume,
 	output logic        d_redir_v,
@@ -536,7 +537,9 @@ always_comb begin
 		nrec.rt  = (jcond(a0.jc0, pd0.i0, pd0.i1, win[1], pd0.sz, opw[2:0])) ? a0.jt0 :
 		           (a0.jc0 != JC_NEVER) ? a0.rt + 10'd1 : a0.rt;
 		if (pd0.legal) begin
-			if (opw[15:12] == 4'hf && (!HAS_FPU || (a0.rt == UA_FPU_GEN && !cf_fp_ok(opw, win[1]))))
+			// Only FPU classes are affected by CACR.DF. CPUSHL also uses line F.
+			if ((opw[15:8] == 8'hf2 || opw[15:8] == 8'hf3) &&
+			    (!HAS_FPU || fpu_disabled || (a0.rt == UA_FPU_GEN && !cf_fp_ok(opw, win[1]))))
 				nrec.exc = 8'd11;
 			else if ((pd0.x0 && (!win[fb][11] || win[fb][8])) || (pd0.x1 && (!win[fp1][11] || win[fp1][8])))
 				nrec.exc = 8'd3;

@@ -29,6 +29,12 @@ module ColdFrost
 	parameter int         BTB_AW       = 8,
 	parameter bit         HAS_FPU      = 1,
 	parameter bit         HAS_MMU      = 1,
+	// log2(sets), four 16-byte ways. Defaults retain the original FPGA
+	// resource footprint. Set both to 9 for the MCF5485's two 32 KiB caches.
+	parameter int         ISET_BITS = 8,
+	parameter int         DSET_BITS = 7,
+	// Keep MCF548x timing by default. Set to 0 to omit modeled waits.
+	parameter bit         CYCLE_ACCURATE = 1,
 	localparam int        BTB_TW       = 30 - BTB_AW
 )(
 
@@ -90,6 +96,10 @@ module ColdFrost
 	output logic        dbg_halted,
 	output logic        dbg_retire_pair
 );
+
+if (ISET_BITS < 8 || ISET_BITS > 9 || DSET_BITS < 7 || DSET_BITS > 9) begin : invalid_cache_size
+	initial $fatal(1, "ISET_BITS must be 8..9, DSET_BITS must be 7..9");
+end
 
 // reset synchronizer: two bus clocks (RSTI is synchronized to the clock-
 // enabled edges, 2.8.3, 7.13), so the reset -- and the release of the bus
@@ -230,14 +240,14 @@ logic [31:0] sn_wword;
 logic [15:0] sn_wbe;
 logic        sn_ic, sn_ic_all, sn_ic_done, sn_ihit;
 logic        sf_req, sf_more, sf_ack, dt_we, dv_we, dv_lv, pq0_v, pq1_v;
-logic  [6:0] sf_set, dt_set, dv_set;
+logic  [DSET_BITS-1:0] sf_set, dt_set, dv_set;
 logic  [1:0] sf_way, dt_way;
-logic [20:0] dt_tag;
+logic [27-DSET_BITS:0] dt_tag;
 logic  [3:0] dv_wm;
 logic [27:0] pq0_l, pq1_l;
 logic [31:0] sn_ic_pa;
 
-ap68060_snoop snoop (
+ap68060_snoop #(.DS(DSET_BITS)) snoop (
 	.clk(clk), .nreset(nreset), .bclk_en(bclk_en), .own(a_oe),
 	.a_i(a_i), .ts_n_i(ts_n_i), .tt_i(tt_i), .snoop_n(snoop_n),
 	.dc_req(sn_req), .dc_pa(sn_pa), .dc_look(sn_look), .dc_hit(sn_hit),
@@ -279,7 +289,7 @@ logic        dm_req, adv_dc1, adv_dc2, adv_ex, adv_wb;
 logic [31:0] dm_va;
 logic  [1:0] dm_mem, dm_msz;
 logic  [2:0] dm_fc;
-logic        dm_lock, dm_locke, dm_super, dm_noalloc, dm_older;
+logic        dm_lock, dm_locke, dm_super, dm_mapped, dm_noalloc, dm_older;
 logic        bht_we, tw_busy;
 logic  [7:0] bht_wa;
 logic        bht_dis;
@@ -298,7 +308,7 @@ logic        uo_rdy;
 logic [31:0] fetch_va, fetch_pa;
 logic fetch_valid, fetch_super, fetch_fault, fetch_miss, translate;
 ap68060_backend #(.HAS_MMU(HAS_MMU), .HAS_FPU(HAS_FPU), .FPU_PIPE(FPU_PIPE), .EARLY_RES(EARLY_RES), .SKID(SKID),
-                  .PCR_REV(PCR_REV)) be (
+                  .PCR_REV(PCR_REV), .CYCLE_ACCURATE(CYCLE_ACCURATE)) be (
 	.mdis(mdis), .fetch_valid(fetch_valid), .fetch_va(fetch_va), .fetch_pa(fetch_pa), .fetch_super(fetch_super),
 	.fetch_fault(fetch_fault), .fetch_miss(fetch_miss), .translate(translate),
 	.clk(clk), .nreset(nreset),
@@ -309,7 +319,7 @@ ap68060_backend #(.HAS_MMU(HAS_MMU), .HAS_FPU(HAS_FPU), .FPU_PIPE(FPU_PIPE), .EA
 	.ucond_v(ucond_v), .ucond(ucond),
 	.sr(sr), .vbr(vbr), .cacr(cacr), .bc_clr(bc_clr), .sfc(sfc), .dfc(dfc),
 	.dm_req(dm_req), .dm_va(dm_va), .dm_mem(dm_mem), .dm_msz(dm_msz),
-	.dm_fc(dm_fc), .dm_lock(dm_lock), .dm_locke(dm_locke), .dm_super(dm_super), .dm_noalloc(dm_noalloc), .dm_ack(dm_ack), .dm_older(dm_older),
+	.dm_fc(dm_fc), .dm_lock(dm_lock), .dm_locke(dm_locke), .dm_super(dm_super), .dm_mapped(dm_mapped), .dm_noalloc(dm_noalloc), .dm_ack(dm_ack), .dm_older(dm_older),
 	.bht_we(bht_we), .bht_wa(bht_wa), .bht_dis(bht_dis),
 	.lp_we(lp_we), .lp_wa(lp_wa), .lp_tk(lp_tk), .lp_mp(lp_mp), .sn_ihit(sn_ihit),
 	.tw_busy(tw_busy), .pst5(pst5),
@@ -332,11 +342,11 @@ ap68060_backend #(.HAS_MMU(HAS_MMU), .HAS_FPU(HAS_FPU), .FPU_PIPE(FPU_PIPE), .EA
 	.halted(dbg_halted), .fetch_stop(be_fstop)
 );
 
-ap68060_dmu #(.DC1_ATC(DC1_ATC)) dmu (
+ap68060_dmu #(.DS(DSET_BITS), .DC1_ATC(DC1_ATC)) dmu (
 	.clk(clk), .nreset(nreset),
 	.adv_ag(adv_ag), .dm_req(dm_req), .dm_va(dm_va), .dm_mem(dm_mem),
 	.dm_msz(dm_msz), .dm_fc(dm_fc), .dm_lock(dm_lock), .dm_locke(dm_locke),
-	.dm_super(dm_super), .dm_noalloc(dm_noalloc), .dm_ack(dm_ack), .iack_lvl(iack_lvl),
+	.dm_super(dm_super), .dm_mapped(dm_mapped), .dm_noalloc(dm_noalloc), .dm_ack(dm_ack), .iack_lvl(iack_lvl),
 	.dm_older(dm_older),
 	.adv_dc1(adv_dc1), .adv_dc2(adv_dc2), .adv_ex(adv_ex), .adv_wb(adv_wb),
 	.kill_now(kill_now), .dm_hold1(dm_hold1),
@@ -349,7 +359,7 @@ ap68060_dmu #(.DC1_ATC(DC1_ATC)) dmu (
 	.mt_done(mt_done), .mt_pa(mt_pa), .mt_fault(mt_fault), .mt_fslw(mt_fslw),
 	.cacr(cacr), .tc(tc), .urp(urp), .srp(srp),
 	.dtt0(dtt0), .dtt1(dtt1), .itt0(itt0), .itt1(itt1),
-	.cdis(cdis || translate), .mdis(1'b1), .tw_busy(tw_busy),
+	.cdis(cdis), .mdis(1'b1), .tw_busy(tw_busy),
 	.iw_req(iw_req), .iw_va(iw_va), .iw_fc2(iw_fc2), .iw_done(iw_done), .iw_ent(iw_ent),
 	.iw_cause(iw_cause),
 	.ic_inv(ic_inv), .ic_inv_scope(ic_inv_scope), .ic_inv_pa(ic_inv_pa),
@@ -397,7 +407,7 @@ logic  [1:0] rq_n;
 dinst_t      rq0, rq1;
 logic        rq_pop, rq_pop_e;
 
-ap68060_fetch #(.BTB_AW(BTB_AW), .DIRECT_TARGET(BRANCH_FOLD && DUAL_ISSUE)) fetch (
+ap68060_fetch #(.IS(ISET_BITS), .BTB_AW(BTB_AW), .DIRECT_TARGET(BRANCH_FOLD && DUAL_ISSUE)) fetch (
 	.fetch_valid(fetch_valid), .fetch_va(fetch_va), .fetch_pa(fetch_pa), .fetch_super(fetch_super),
 	.fetch_fault(fetch_fault), .fetch_miss(fetch_miss), .translate(translate),
 	.clk(clk), .nreset(nreset),
@@ -435,7 +445,7 @@ assign b_wdata[1] = '0;
 
 ap68060_decode #(.HAS_FPU(HAS_FPU), .HAS_MMU(HAS_MMU), .LOOP_PRED(LOOP_PRED), .BRANCH_FOLD(BRANCH_FOLD),
                  .BHT_AW(BHT_AW), .BTB_AW(BTB_AW)) dec (
-	.allow_pair(DUAL_ISSUE && !sr[15]),
+	.fpu_disabled(cacr[4]), .allow_pair(DUAL_ISSUE && !sr[15]),
 	.clk(clk), .nreset(nreset), .flush(fe_flush),
 	.ras_rv(ras_rv), .ras_rtp(ras_rtp), .ras_rn(ras_rn),
 	.win(win), .win_flt(win_flt), .win_fdem(win_fdem), .win_fatc(win_fatc),
