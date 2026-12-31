@@ -36,7 +36,8 @@ function automatic logic cf_extensions_ok(
 		16'b1010???0??00????: cf_extensions_ok = extension[10:9] != 2'b10 && (extension & 16'hf02f) == 0;
 		16'b1010???0????????: cf_extensions_ok = extension[10:9] != 2'b10;
 		16'h4e7b: cf_extensions_ok = extension[11:0] == 12'h002 || extension[11:0] == 12'h801 || extension[11:0] == 12'h800 ||
-		                             (HAS_MMU && (extension[11:0] == 12'h003 || extension[11:0] == 12'h008));
+		                             (extension[11:0] >= 12'h004 && extension[11:0] <= 12'h007) ||
+                                     (HAS_MMU && (extension[11:0] == 12'h003 || extension[11:0] == 12'h008));
 		16'b0100110000??????: cf_extensions_ok = (extension & 16'h87ff) == 0;
 		16'b0100110001??????: cf_extensions_ok = (extension & 16'h87f8) == 0;
 		default: ;

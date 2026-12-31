@@ -5,6 +5,7 @@ mkdir -p tb/build
 compile() {
     log="tb/build/$1.log"
     if ! iverilog -g2012 -Wimplicit -s tb_core -Ptb_core.DUAL_ISSUE="$2" \
+        -Ptb_core.CYCLE_ACCURATE="${CYCLE_ACCURATE:-1}" \
         -Ptb_core.BRANCH_FOLD="${3:-1}" -Ptb_core.BHT_AW="${4:-8}" \
         -Ptb_core.BTB_AW="${5:-8}" -Ptb_core.LOOP_PRED="${6:-0}" \
         -Ptb_core.HAS_FPU="${7:-1}" -Ptb_core.HAS_MMU="${8:-1}" \

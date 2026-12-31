@@ -1,7 +1,7 @@
 // ColdFrost V4e floating-point execute engine. MCF548x RM rev. 5, ch. 6.
 // All state, including the writeback interval, advances on enabled edges.
 // A command transfers on req && ready. Its first edge counts as cycle 1.
-module cf_fpu #(parameter bit PIPE = 0, SPLIT_DOUBLE = 0) (
+module cf_fpu #(parameter bit PIPE = 0, SPLIT_DOUBLE = 0, CYCLE_ACCURATE = 1) (
     input logic clk, nreset, ce,
     input logic req,
     output logic ready, busy, piped, done,
@@ -393,15 +393,16 @@ module cf_fpu #(parameter bit PIPE = 0, SPLIT_DOUBLE = 0) (
         integer clocks;
         case (op)
             MOV,ABS,NEG,TST: clocks = 1;
-            DIV: clocks = 23;
+            // One launch, 18 quotient steps and one rounding edge.
+            DIV: clocks = CYCLE_ACCURATE ? 23 : 20;
             SQRT: clocks = 56;
             default: clocks = 4;
         endcase
-        if (cls == 3) clocks = traps ? 3 : 2;
+        if (cls == 3) clocks = CYCLE_ACCURATE && traps ? 3 : 2;
         if (cls == 2 || cls == 3) begin
             // The core supplies the additional beat in D2 for a split bus.
             if (fmt == 5 && !SPLIT_DOUBLE) clocks = clocks + 1;
-            if (fmt == 0 || fmt == 4 || fmt == 6) clocks = clocks + 4;
+            if (CYCLE_ACCURATE && (fmt == 0 || fmt == 4 || fmt == 6)) clocks = clocks + 4;
         end
         latency = clocks[5:0];
     endfunction

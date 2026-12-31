@@ -1,4 +1,4 @@
-module cf_mac (
+module cf_mac #(parameter bit CYCLE_ACCURATE = 1) (
     input logic clk, nreset, valid, advance, commit, kill,
     input logic [3:0] command,
     input logic [15:5] control,
@@ -99,7 +99,10 @@ module cf_mac (
     logic extra_done;
     wire read_acc = command == FROM_ACC || command == CLEAR_ACC;
     wire waiting = |(reads & (busy1 | busy2 | busy3));
-    assign hold = valid && (waiting || (read_acc && !extra_done && (saturate || narrow || rounding)));
+    // The modeled accumulator pipeline adds latency. The datapath already
+    // forwards the committing state through current and stalls with WB.
+    assign hold = CYCLE_ACCURATE && valid &&
+                  (waiting || (read_acc && !extra_done && (saturate || narrow || rounding)));
     always @* begin
         updated = current;
         next_bank = bank;

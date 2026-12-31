@@ -1,7 +1,7 @@
 // ColdFrost V4e FPU interface. D1 checks opcodes, extensions and privilege.
 // The microsequencer moves memory operands and the backend supplies a safe
 // issue boundary. Register operations issue directly from the fused CHK uop.
-module ap68060_fpif #(parameter bit FPU_PIPE = 0) (
+module ap68060_fpif #(parameter bit FPU_PIPE = 0, CYCLE_ACCURATE = 1) (
     input logic clk, nreset, ex_v, fuse, last, safe, adv, kill, dfp,
     input logic [3:0] sub,
     input logic [3:0] beat,
@@ -81,7 +81,7 @@ module ap68060_fpif #(parameter bit FPU_PIPE = 0) (
         endcase
     endfunction
 
-    cf_fpu #(.PIPE(FPU_PIPE), .SPLIT_DOUBLE(1)) fpu (
+    cf_fpu #(.PIPE(FPU_PIPE), .SPLIT_DOUBLE(1), .CYCLE_ACCURATE(CYCLE_ACCURATE)) fpu (
         .clk(clk), .nreset(nreset), .ce(1'b1), .req(request), .ready(ready),
         .busy(busy), .done(), .piped(), .op_class(cls), .opmode(ext[6:0]),
         .src_fmt(fmt), .src_r(store ? ext[9:7] : ext[12:10]), .dst_r(ext[9:7]),
@@ -122,7 +122,7 @@ module ap68060_fpif #(parameter bit FPU_PIPE = 0) (
                         dkill = |store_exception;
                     end
                 end else if (input_op) hold = !ready;
-                COND: if (control[15] && !bsun_waited) hold = 1;
+                COND: if (CYCLE_ACCURATE && control[15] && !bsun_waited) hold = 1;
                       else if (signaling && control[15]) xvec = 48;
                       else taken = fp_cond(opw[5:0],cc);
                 RS0: if (av[31:24] != 0 && av[31:24] != 5 && av[31:24] != 8'he5)

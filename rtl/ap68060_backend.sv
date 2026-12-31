@@ -30,7 +30,8 @@ module ap68060_backend
 	parameter bit         FPU_PIPE  = 1,
 	parameter bit         EARLY_RES = 1,
 	parameter bit         SKID      = 1,      // the skid register in front of AG
-	parameter logic [7:0] PCR_REV   = 8'h06       // PCR revision number (bits 15-8)
+	parameter logic [7:0] PCR_REV   = 8'h06,      // PCR revision number (bits 15-8)
+	parameter bit         CYCLE_ACCURATE = 1
 )(
 	input  logic        clk,
 	input  logic        nreset,
@@ -78,7 +79,7 @@ module ap68060_backend
 	output logic  [2:0] dm_fc,
 	output logic        dm_lock,
 	output logic        dm_locke,
-	output logic        dm_super,
+	output logic        dm_super, dm_mapped,
 	output logic        dm_older,       // uops older than DC2 are in EX or WB
 	input  logic        sn_ihit,        // a snoop dropped valid instruction-cache data
 	input  logic        tw_busy,        // the DMU runs a table search
@@ -275,7 +276,18 @@ assign stall_dc2 = dc2_v && (dc2_hold || stall_ex);
 assign stall_dc1 = dc1_v && (stall_dc2 || dm_hold1);
 logic mmu_busy, mmu_dc2, mmu_ex, mmu_wb, mmu_error, mmu_local, mmu_fault;
 logic [31:0] mmu_pa, mmu_read, mmu_address;
-assign stall_ag  = ag_v  && (ag_hold  || stall_dc1 || mmu_busy);
+// MOVEC redirects at commit. Do not let a younger operand reach the
+// bus under the previous permissions, cache mode or FPU enable state.
+// HALT must also keep younger operations out of the memory pipeline
+// and leave the halted PC in WB, even when it completes in one clock.
+function automatic logic serial_control(input uop_t u);
+	serial_control = u.op == OP_SPW || (u.op == OP_MISC && u.cond == 4'd10);
+endfunction
+wire control_pending = halted || (dc1_v && serial_control(dc1_u)) ||
+                       (dc2_v && serial_control(dc2_u)) ||
+                       (ex_v  && serial_control(ex_u)) ||
+                       (wb_v  && serial_control(wb_u));
+assign stall_ag  = ag_v  && (ag_hold || stall_dc1 || mmu_busy || control_pending);
 
 assign adv_wb  = wb_v  && !stall_wb;
 assign adv_ex  = ex_v  && !stall_ex;
@@ -421,7 +433,8 @@ endfunction
 wire mask_wait = mac_masked && ((dc1_v && writes_mask(dc1_u)) ||
                 (dc2_v && writes_mask(dc2_u)) || (ex_v && writes_mask(ex_u)) ||
                 (wb_v && writes_mask(wb_u)));
-assign ag_hold = ag_interlock || mask_wait || (ag_u.indirect && ag_u.idx_v && !jump_indexed);
+assign ag_hold = ag_interlock || mask_wait ||
+                 (CYCLE_ACCURATE && ag_u.indirect && ag_u.idx_v && !jump_indexed);
 wire [31:0] ag_updv = ag_u.restore_base ? rrd[2] : (ag_u.pinc ? ag_pinc : ag_ea) & (mac_masked ? mac_mask : 32'hffffffff);
 wire [31:0] ag_u2v  = rrd[2] + {{24{ag_u.upd2_amt[7]}}, ag_u.upd2_amt};
 // bit field memory transfers sized by the field (see ucode.py _bf_mem_load)
@@ -541,8 +554,15 @@ wire        ag_casmis = (ag_u.op == OP_CAS) && (ag_u.mem != M_NONE) &&
 wire memory_access = adv_ag && (ag_u.mem != M_NONE) && (ag_u.exc == 8'd0) && !ag_cancel && !ag_snref &&
                     !ag_casmis;
 wire special_access = dm_fc == 7;
-assign dm_req = memory_access && (special_access || !(mmu_local || mmu_fault));
-assign dm_va = special_access ? ag_maddr : mmu_pa;
+// MMUBAR wins over ACRs. A matched region bypasses the TLB even
+// when its protection check will fail in the DMU.
+wire data_acr = !mmu_local && (cf_acr_hit(dtt0_r, ag_maddr, dm_super) ||
+                              cf_acr_hit(dtt1_r, ag_maddr, dm_super));
+wire fetch_acr = cf_acr_hit(itt0_r, fetch_va, fetch_super) ||
+                 cf_acr_hit(itt1_r, fetch_va, fetch_super);
+assign dm_req = memory_access && (special_access || data_acr || !(mmu_local || mmu_fault));
+assign dm_va = (special_access || data_acr) ? ag_maddr : mmu_pa;
+assign dm_mapped = translate && !data_acr && !special_access;
 assign dm_mem     = ag_u.mem;
 assign dm_msz     = ag_msz;
 // BUSCR: L locks every operand access from the next one on, LE marks the
@@ -633,7 +653,7 @@ wire         ex_div0    = (ex_u.op == OP_DIV) &&
 // Hold the same uop through its last execution edge. Do not charge
 // cycles belonging to an older stalled write or carry time across a flush.
 logic [4:0] ex_elapsed;
-wire ex_delay = ex_v && ex_elapsed < ex_u.extra_clocks;
+wire ex_delay = CYCLE_ACCURATE && ex_v && ex_elapsed < ex_u.extra_clocks;
 always_ff @(posedge clk) begin
 	if (!nreset || adv_ex || kill_now) ex_elapsed <= 0;
 	else if (ex_delay && !stall_wb) ex_elapsed <= ex_elapsed + 1'b1;
@@ -661,7 +681,7 @@ ap68060_muldiv md (
 // also gates every architectural effect with kill_now.
 wire         ex_is_fp = (ex_u.op == OP_FPU);
 if (HAS_FPU) begin : floating_point
-ap68060_fpif #(.FPU_PIPE(FPU_PIPE)) fpif (
+ap68060_fpif #(.FPU_PIPE(FPU_PIPE), .CYCLE_ACCURATE(CYCLE_ACCURATE)) fpif (
 	.clk(clk), .nreset(nreset),
 	.ex_v(ex_v && ex_is_fp && !ex_fault && ex_u.exc == 8'd0), .sub(ex_u.cond),
 	.fuse(ex_u.sz == ap68060_pkg::SZ_W),
@@ -885,10 +905,10 @@ function automatic logic [31:0] spr_read(input logic [7:0] n);
 		8'h01: spr_read = {29'd0, dfc_r};
 		8'h02: spr_read = cacr_r;
 		8'h03: spr_read = tc_r;
-		8'h04: spr_read = itt0_r;
-		8'h05: spr_read = itt1_r;
-		8'h06: spr_read = dtt0_r;
-		8'h07: spr_read = dtt1_r;
+		8'h04: spr_read = dtt0_r;
+		8'h05: spr_read = dtt1_r;
+		8'h06: spr_read = itt0_r;
+		8'h07: spr_read = itt1_r;
 		8'h08: spr_read = {bus_l, bus_sl, bus_le, bus_sle, 28'd0};            // BUSCR
 		8'h11: spr_read = vbr_r;
 		8'h16: spr_read = urp_r;
@@ -923,8 +943,10 @@ typedef struct packed {
 } exo_t;
 
 wire  ex_slow = is_slow(ex_u.op);
-// The V4e shifter, status reads and PULSE bypass the legacy second cycle.
-wire  ex_direct = ex_u.op == OP_ASL || ex_u.op == OP_ASR ||
+// Fast mode also forwards other slow-ALU results as soon as the
+// required bitfield/rotate preparation (if any) has completed.
+wire  ex_direct = (!CYCLE_ACCURATE && ex_slow && (!ex_pre || ex_pb)) ||
+                  ex_u.op == OP_ASL || ex_u.op == OP_ASR ||
                   ex_u.op == OP_LSL || ex_u.op == OP_LSR || ex_u.op == OP_SPR ||
                   (ex_u.op == OP_MISC && ex_u.cond == 11);
 wire  ex_shift = (ex_u.op == OP_ASL) || (ex_u.op == OP_ASR) || (ex_u.op == OP_LSL) ||
@@ -1224,12 +1246,12 @@ if (HAS_MMU) begin : virtual_memory
 		.clk(clk), .nreset(nreset), .mdis(mdis),
 		.control_write(wb_commit && wb_u.op == ap68060_pkg::OP_SPW),
 		.control_number(wb_u.imm_b[7:0]), .control_data(wb_res),
-		.fetch_valid(fetch_valid), .fetch_va(fetch_va), .fetch_super(fetch_super), .fetch_pa(fetch_pa),
+		.fetch_valid(fetch_valid && !fetch_acr), .fetch_va(fetch_va), .fetch_super(fetch_super), .fetch_pa(fetch_pa),
 		.fetch_fault(fetch_fault), .fetch_miss(fetch_miss), .translate(translate),
 		.data_va(ag_maddr), .data_super(dm_super), .data_long(dm_msz == ap68060_pkg::SZ_L),
 		.data_write(ag_wr), .data_read(dm_mem != ap68060_pkg::M_ST), .data_pa(mmu_pa),
 		.internal_access(mmu_local), .data_fault(mmu_fault), .read_value(mmu_read),
-		.accept(memory_access && !special_access), .adv_dc1(adv_dc1), .adv_dc2(adv_dc2),
+		.accept(memory_access && !special_access && !data_acr), .adv_dc1(adv_dc1), .adv_dc2(adv_dc2),
 		.adv_ex(adv_ex), .adv_wb(adv_wb), .kill(kill_now), .store_value(wb_st_data),
 		.busy(mmu_busy), .local_dc2(mmu_dc2), .local_ex(mmu_ex), .local_wb(mmu_wb),
 		.fault_pending(mmu_error), .fault_miss(mmu_miss), .fault_address(mmu_address)
@@ -1240,7 +1262,7 @@ end else begin : physical_memory
 	assign {fetch_fault, fetch_miss, mmu_miss, translate, mmu_local, mmu_fault, mmu_read, mmu_busy, mmu_dc2,
 	        mmu_ex, mmu_wb, mmu_error, mmu_address} = '0;
 end
-cf_mac mac (
+cf_mac #(.CYCLE_ACCURATE(CYCLE_ACCURATE)) mac (
 	.clk(clk), .nreset(nreset), .valid(ex_v && ex_u.op == ap68060_pkg::OP_MAC && !ex_fault),
 	.advance(adv_ex), .commit(wb_commit && wb_u.op == ap68060_pkg::OP_MAC), .kill(kill_now),
 	.command(ex_u.cond), .control(ex_u.imm_b[15:5]), .rx(ex_av), .ry(ex_bv),
@@ -1684,19 +1706,18 @@ always_ff @(posedge clk) begin
 			// architectural commit: the back file's write ports (bwe)
 			if (wb_u.last) ccr_b <= wb_ccr;
 			if (wb_u.op == OP_SPW) begin
-				// MOVEC to the 68060's control registers (masks: WinUAE
-				// m68k_move2c; CABC and CUBC act and read as zero)
+				// MOVEC serializes decode. ACR0/1 use the data ports, ACR2/3 the instruction ports.
 				case (wb_u.imm_b[7:0])
 					8'h00: sfc_r  <= wb_res[2:0];
 					8'h01: dfc_r  <= wb_res[2:0];
 					8'h02: begin
-						cacr_r <= wb_res & 32'hF880_E000;
+						cacr_r <= wb_res & 32'hF880_E010;
 						bc_clr <= wb_res[22] || wb_res[21];
 					end
-					8'h04: itt0_r <= wb_res & 32'hFFFF_E364;
-					8'h05: itt1_r <= wb_res & 32'hFFFF_E364;
-					8'h06: dtt0_r <= wb_res & 32'hFFFF_E364;
-					8'h07: dtt1_r <= wb_res & 32'hFFFF_E364;
+					8'h04: dtt0_r <= wb_res & 32'hFFFF_E46C;
+					8'h05: dtt1_r <= wb_res & 32'hFFFF_E46C;
+					8'h06: itt0_r <= wb_res & 32'hFFFF_E468;
+					8'h07: itt1_r <= wb_res & 32'hFFFF_E468;
 					8'h11: vbr_r <= wb_res & 32'hfff0_0000;
 					8'h16: urp_r  <= wb_res & 32'hFFFF_FE00;
 					8'h17: srp_r  <= wb_res & 32'hFFFF_FE00;

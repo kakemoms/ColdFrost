@@ -29,6 +29,7 @@
 module ap68060_snoop
 	import ap68060_pkg::*;
 #(
+	parameter int DS = 9,
 	parameter int DQ = 2,           // full lookups (a push's line)
 	parameter int FQ = 8            // fast invalidations
 )(
@@ -52,17 +53,17 @@ module ap68060_snoop
 	output logic        dc_ovf,         // (simulation) the queue overflowed
 	output logic        busy,           // invalidations still to be made
 	output logic        sf_req,         // a way to invalidate (fast)
-	output logic  [6:0] sf_set,
+	output logic  [DS-1:0] sf_set,
 	output logic  [1:0] sf_way,
 	output logic        sf_more,        // ... and another one after it
 	input  logic        sf_ack,
 	// the data cache's state, for the copy
 	input  logic        dt_we,
-	input  logic  [6:0] dt_set,
+	input  logic  [DS-1:0] dt_set,
 	input  logic  [1:0] dt_way,
-	input  logic [20:0] dt_tag,
+	input  logic [27-DS:0] dt_tag,
 	input  logic        dv_we,
-	input  logic  [6:0] dv_set,
+	input  logic  [DS-1:0] dv_set,
 	input  logic  [3:0] dv_wm,
 	input  logic        dv_lv,
 	input  logic        pq0_v,
@@ -87,21 +88,21 @@ wire [27:0] nl    = a_i[31:4];
 // at the snooped set on the TS clock; the writes the reads cannot see yet
 // are laid over the result
 //--------------------------------------------------------------------------
-logic [20:0] ct_q [4];
+logic [27-DS:0] ct_q [4];
 logic        cv_q [4];
 genvar gw;
 generate
 	for (gw = 0; gw < 4; gw++) begin : g_way
-		(* ramstyle = "M10K, no_rw_check" *) logic [20:0] ct [0:127];
-		(* ramstyle = "M10K, no_rw_check" *) logic       cv [0:127];
+		(* ramstyle = "M10K, no_rw_check" *) logic [27-DS:0] ct [0:(1<<DS)-1];
+		(* ramstyle = "M10K, no_rw_check" *) logic       cv [0:(1<<DS)-1];
 		always_ff @(posedge clk) begin
 			if (dt_we && dt_way == 2'(gw)) ct[dt_set] <= dt_tag;
 			if (dv_we && dv_wm[gw]) cv[dv_set] <= dv_lv;
-			ct_q[gw] <= ct[nl[6:0]];
-			cv_q[gw] <= cv[nl[6:0]];
+			ct_q[gw] <= ct[nl[DS-1:0]];
+			cv_q[gw] <= cv[nl[DS-1:0]];
 		end
 		// synthesis translate_off
-		initial for (int i = 0; i < 128; i++) begin ct[i] = '0; cv[i] = 1'b0; end
+		initial for (int i = 0; i < (1<<DS); i++) begin ct[i] = '0; cv[i] = 1'b0; end
 		// synthesis translate_on
 	end
 endgenerate
@@ -112,9 +113,9 @@ logic [27:0] sp_l;
 // the writes that land with or after the reads: the tag write and the
 // valid write of the TS clock, the valid write of this one
 logic        ow_t, ow_v;
-logic  [6:0] ow_tset, ow_vset;
+logic  [DS-1:0] ow_tset, ow_vset;
 logic  [1:0] ow_tway;
-logic [20:0] ow_tag;
+logic [27-DS:0] ow_tag;
 logic  [3:0] ow_wm;
 logic        ow_lv;
 always_ff @(posedge clk) begin
@@ -133,19 +134,19 @@ end
 logic       sp_hit, sp_slow;
 logic [1:0] sp_way;
 always_comb begin
-	logic [20:0] t [4];
+	logic [27-DS:0] t [4];
 	logic        v [4];
 	for (int i = 0; i < 4; i++) begin
 		t[i] = ct_q[i];
 		v[i] = cv_q[i];
-		if (ow_t && ow_tset == sp_l[6:0] && ow_tway == 2'(i)) t[i] = ow_tag;
-		if (ow_v && ow_vset == sp_l[6:0] && ow_wm[i]) v[i] = ow_lv;
-		if (dv_we && dv_set == sp_l[6:0] && dv_wm[i]) v[i] = dv_lv;
+		if (ow_t && ow_tset == sp_l[DS-1:0] && ow_tway == 2'(i)) t[i] = ow_tag;
+		if (ow_v && ow_vset == sp_l[DS-1:0] && ow_wm[i]) v[i] = ow_lv;
+		if (dv_we && dv_set == sp_l[DS-1:0] && dv_wm[i]) v[i] = dv_lv;
 	end
 	sp_hit = 1'b0;
 	sp_way = 2'd0;
 	for (int i = 0; i < 4; i++)
-		if (v[i] && t[i] == sp_l[27:7]) begin sp_hit = 1'b1; sp_way = 2'(i); end
+		if (v[i] && t[i] == sp_l[27:DS]) begin sp_hit = 1'b1; sp_way = 2'(i); end
 	sp_slow = (pq0_v && pq0_l == sp_l) || (pq1_v && pq1_l == sp_l);
 end
 
@@ -155,7 +156,7 @@ end
 // A hit is queued; with the queue empty it also asks at once, so the DMU
 // freezes for it the next clock (two clocks after the TS, as soon as the
 // full lookup used to), when the entry is at the head
-logic [8:0] fq [FQ];
+logic [DS+1:0] fq [FQ];
 logic [$clog2(FQ):0] fn;
 logic        fq_ovf, dq_ovf;
 logic        sp_new;            // a hit not queued yet
@@ -163,10 +164,10 @@ assign dc_ovf = fq_ovf || dq_ovf;
 always_comb begin
 	sp_new = sp_v && sp_hit && !sp_slow;
 	for (int i = 0; i < FQ; i++)
-		if (i < fn && !(sf_ack && i == 0) && fq[i] == {sp_l[6:0], sp_way}) sp_new = 1'b0;
+		if (i < fn && !(sf_ack && i == 0) && fq[i] == {sp_l[DS-1:0], sp_way}) sp_new = 1'b0;
 end
 assign sf_req  = (fn != 0) || sp_new;
-assign sf_set  = fq[0][8:2];
+assign sf_set  = fq[0][DS+1:2];
 assign sf_way  = fq[0][1:0];
 assign sf_more = (fn > 1) || (fn == 1 && sp_new);
 
@@ -184,7 +185,7 @@ always_ff @(posedge clk) begin
 		end
 		if (sp_new) begin
 			if (n < FQ) begin
-				fq[n] <= {sp_l[6:0], sp_way};
+				fq[n] <= {sp_l[DS-1:0], sp_way};
 				n = n + 1'd1;
 			end
 			else fq_ovf <= 1'b1;

@@ -5,8 +5,8 @@
 //                                                                          //
 // Mirrors the back end's DC1, DC2, EX and WB stages for memory uops.       //
 //                                                                          //
-// Data cache (MC68060UM section 5): 8 Kbytes, four ways of 128 sets of    //
-// 16-byte lines, physically tagged (PA31-11; the set is PA10-4 = LA10-4). //
+// ColdFire data cache: four ways, 2**DS sets of 16-byte lines.             //
+// PA[DS+3:4] selects a set; the remaining upper bits form the tag.        //
 // A valid and a dirty bit per line; replacement takes the first invalid   //
 // way, else a 2-bit counter (CACR.FOC, the 1/2-cache mode: ways 0 and 1). //
 // Copyback and write-through cachable, precise and imprecise cache-       //
@@ -57,7 +57,8 @@ module ap68060_dmu
 #(
 	// DC1's own ATC read port and tag compare beside xlate (65 MHz timing;
 	// 0: DC1's hit and way are xlate's, the port is not built)
-	parameter bit DC1_ATC = 1
+	parameter bit DC1_ATC = 1,
+	parameter int DS = 9
 )
 (
 	input  logic        clk,
@@ -72,7 +73,7 @@ module ap68060_dmu
 	input  logic  [2:0] dm_fc,
 	input  logic        dm_lock,
 	input  logic        dm_locke,
-	input  logic        dm_super,
+	input  logic        dm_super, dm_mapped,
 	input  logic        dm_noalloc,
 	input  logic  [1:0] dm_ack,         // acknowledge cycle: 1 IACK, 2 BKPT, 3 LPSTOP
 	input  logic  [2:0] iack_lvl,
@@ -186,7 +187,7 @@ module ap68060_dmu
 	// and way, invalidated in one frozen clock (sf_ack), one per clock while
 	// sf_more says another follows
 	input  logic        sf_req,
-	input  logic  [6:0] sf_set,
+	input  logic  [DS-1:0] sf_set,
 	input  logic  [1:0] sf_way,
 	input  logic        sf_more,
 	output logic        sf_ack,
@@ -194,11 +195,11 @@ module ap68060_dmu
 	// takes them), the valid writes (a clock after they land), and the
 	// dirty lines waiting for a push, which only the full lookup handles
 	output logic        dt_we,
-	output logic  [6:0] dt_set,
+	output logic  [DS-1:0] dt_set,
 	output logic  [1:0] dt_way,
-	output logic [20:0] dt_tag,
+	output logic [27-DS:0] dt_tag,
 	output logic        dv_we,
-	output logic  [6:0] dv_set,
+	output logic  [DS-1:0] dv_set,
 	output logic  [3:0] dv_wm,
 	output logic        dv_lv,
 	output logic        pq0_v,
@@ -233,6 +234,7 @@ typedef struct packed {
 	logic        lock;
 	logic        locke;
 	logic        smode;    // FC2
+	logic        mapped;   // address already translated by the ColdFire MMU
 	logic        noalloc;
 	logic  [1:0] ack;      // acknowledge cycle (TT=3): 1 IACK, 2 BKPT, 3 LPSTOP
 } req_t;
@@ -280,12 +282,6 @@ function automatic logic [2:0] fc_tm(input logic [2:0] fc);
 	fc_tm = (fc == 3'd2) ? 3'd1 : (fc == 3'd6) ? 3'd5 : fc;
 endfunction
 
-// TTR match on A31-24 with mask, E, and the S field
-function automatic logic ttr_hit(input logic [31:0] t, input logic [31:0] a,
-                                 input logic s);
-	ttr_hit = t[15] && (((a[31:24] ^ t[31:24]) & ~t[23:16]) == 8'd0) &&
-	          (t[14] || (t[13] == s));
-endfunction
 
 // n bytes at offset o of a line, right aligned
 function automatic logic [31:0] take(input logic [127:0] line, input logic [3:0] o,
@@ -339,18 +335,18 @@ endfunction
 // scan's (dirty), and at the write's set, which forms the word written
 // (the ways not written keep their bits).  A clear of every line (CINVA,
 // reset) sweeps the 64 sets (E_M_CLR)
-(* ramstyle = "MLAB, no_rw_check" *) logic [7:0] lsd [128];   // DC1's set
-(* ramstyle = "MLAB, no_rw_check" *) logic [7:0] lse [128];   // lv_ra
-(* ramstyle = "MLAB, no_rw_check" *) logic [7:0] lsw [128];   // the write's set
-logic  [6:0] lv_ra;                // the engine copy's read: see below
+(* ramstyle = "MLAB, no_rw_check" *) logic [7:0] lsd [1<<DS];   // DC1's set
+(* ramstyle = "MLAB, no_rw_check" *) logic [7:0] lse [1<<DS];   // lv_ra
+(* ramstyle = "MLAB, no_rw_check" *) logic [7:0] lsw [1<<DS];   // the write's set
+logic  [DS-1:0] lv_ra;                // the engine copy's read: see below
 wire   [3:0] lvd_q;                // DC1's set (m1)
 wire   [3:0] lve_q;                // the engine's (or the snoop's) set
-logic  [6:0] clr_i;                // the clear sweep's set
+logic  [DS-1:0] clr_i;                // the clear sweep's set
 logic        clr_rst;              // ... after reset (else CINVA: then E_M_IC)
 // synthesis translate_off
-logic [3:0]  lv  [128];             // (simulation: the flip-flop model, checked)
+logic [3:0]  lv  [1<<DS];             // (simulation: the flip-flop model, checked)
 // synthesis translate_off
-initial for (int i = 0; i < 128; i++) lv[i] = 4'd0;
+initial for (int i = 0; i < (1<<DS); i++) lv[i] = 4'd0;
 // synthesis translate_on
 // synthesis translate_on
 // dirty [set][way] (the push writes the whole line): read at the scan's
@@ -359,12 +355,12 @@ initial for (int i = 0; i < 128; i++) lv[i] = 4'd0;
 // line leaves the fast path: the line is pushed first).  No clear: every
 // read is of a valid line, and whatever makes a line valid writes its
 // dirty bit
-logic  [6:0] ld_ra;
+logic  [DS-1:0] ld_ra;
 wire   [7:0] lsm_q = lse[lv_ra];
 wire   [3:0] ld_q  = lsm_q[7:4];
 // the maintenance scan's set, its valid and dirty bits: a copy the write
 // port keeps current (the scan's decision reads 4 bits, not 256)
-logic  [6:0] sc_set;
+logic  [DS-1:0] sc_set;
 logic  [3:0] sc_lv, sc_ld;
 logic [1:0]  rrc;                  // replacement counter
 
@@ -372,7 +368,7 @@ logic [1:0]  rrc;                  // replacement counter
 logic        steal, steal_q;
 logic [31:0] st_la;                // engine lookup address (logical, for the ATC)
 logic        st_fc2;
-logic  [6:0] st_set;               // engine data/tag set
+logic  [DS-1:0] st_set;               // engine data/tag set
 
 // snoop port phases: A presents the snooped set, B compares, H holds the
 // cache for the snooper's action, R re-reads the owner's address; F
@@ -398,16 +394,16 @@ logic        bo_later;             // a piece of this transfer has completed: a
 // The lookup set: AG's address (late: register read, address adders)
 // passes one LUT; the other choices are registers, merged beforehand.
 // Each way's RAMs get their own copy of that LUT (fanout 18, not 72).
-wire  [6:0] la_alt   = sn_rset ? sn_pa[10:4] : steal ? st_set : m1.a[10:4];
+wire  [DS-1:0] la_alt   = sn_rset ? sn_pa[DS+3:4] : steal ? st_set : m1.a[DS+3:4];
 wire        la_ag    = adv_ag && !sn_rset && !steal;
 
 // tags: port A for lookups (DC1 or stolen), port B for engine reads/writes
-logic [20:0] tq_a [4];
-logic [20:0] tq_b [4];
+logic [27-DS:0] tq_a [4];
+logic [27-DS:0] tq_b [4];
 logic        tw_b;
-logic  [6:0] tset_b;
+logic  [DS-1:0] tset_b;
 logic  [1:0] tway_b;
-logic [20:0] twd_b;
+logic [27-DS:0] twd_b;
 
 // data: write port for stores and fills, read port for DC1 / engine
 logic  [63:0] dqc;                 // DC1's two long words, every clock
@@ -417,7 +413,7 @@ logic         dq_new;              // DC2 took a new uop at the last edge: dqc
 xres_t        x_dc1;               // DC1's translation and lookup
 logic [127:0] dq_rn [4];           // unregistered output (engine)
 logic         dw;
-logic  [6:0]  dw_set;
+logic  [DS-1:0]  dw_set;
 logic  [1:0]  dw_way;
 logic [15:0]  dw_be;
 logic  [1:0]  dw_src;              // 0 dw_word on every long word, 1 bo_line, 2 pv_line
@@ -425,7 +421,7 @@ logic [31:0]  dw_word;
 logic [127:0] dw_wdata;
 // the previous cycle's RAM write (it landed at the last edge)
 logic         dwq;
-logic  [6:0]  dwq_set;
+logic  [DS-1:0]  dwq_set;
 logic  [1:0]  dwq_way, dwq_src;
 logic [15:0]  dwq_be;
 logic [31:0]  dwq_word;
@@ -459,7 +455,7 @@ endfunction
 // the WB fast store of this cycle (its RAM write is dw next cycle): merged
 // into DC2's copy now, so a load behind it does not wait for that write
 logic         wfm;
-logic  [6:0]  wfm_set;
+logic  [DS-1:0]  wfm_set;
 logic  [1:0]  wfm_way;
 logic [15:0]  wfm_be;
 logic [31:0]  wfm_word;
@@ -468,14 +464,14 @@ logic         dwp;            // this cycle's dw was merged a cycle ago (wfm)
 genvar gw;
 generate
 	for (gw = 0; gw < 4; gw++) begin : g_way
-		(* keep *) wire [6:0] la_set_n = la_ag ? dm_va[10:4] : la_alt;
-		ap68060_tdp #(.AW(7), .DW(21)) tag (
+		(* keep *) wire [DS-1:0] la_set_n = la_ag ? dm_va[DS+3:4] : la_alt;
+		ap68060_tdp #(.AW(DS), .DW(28-DS)) tag (
 			.clk(clk),
-			.addr_a(la_set_n), .we_a(1'b0), .wd_a(21'd0), .q_a(tq_a[gw]),
+			.addr_a(la_set_n), .we_a(1'b0), .wd_a({(28-DS){1'b0}}), .q_a(tq_a[gw]),
 			.qa_raw(), .qa_bv(), .qa_bd(),
 			.addr_b(tset_b), .we_b(tw_b && tway_b == 2'(gw)), .wd_b(twd_b), .q_b(tq_b[gw])
 		);
-		ap68060_sdp_be #(.AW(7), .NB(16), .OREG(0)) dat (
+		ap68060_sdp_be #(.AW(DS), .NB(16), .OREG(0)) dat (
 			.clk(clk),
 			.we(dw && dw_way == 2'(gw)), .waddr(dw_set), .wbe(dw_be), .wdata(dw_wdata),
 			.raddr(la_set_n), .oce(1'b1), .q(dq_rn[gw])
@@ -505,16 +501,16 @@ always_ff @(posedge clk) begin
 	l = '0;
 	for (int j = 0; j < 4; j++) if (d1_mj[j]) l = l | pair(dq_rn[j], m1.a[3:2]);
 	dqc <= l;
-	mc_v[0] <= dwq && dwq_src == 2'd0 && dwq_set == m1.a[10:4] && d1_mj[dwq_way];
-	mc_v[1] <= dw && dw_src == 2'd0 && dw_set == m1.a[10:4] && d1_mj[dw_way];
-	mc_v[2] <= wfm && wfm_set == m1.a[10:4] && d1_mj[wfm_way];
+	mc_v[0] <= dwq && dwq_src == 2'd0 && dwq_set == m1.a[DS+3:4] && d1_mj[dwq_way];
+	mc_v[1] <= dw && dw_src == 2'd0 && dw_set == m1.a[DS+3:4] && d1_mj[dw_way];
+	mc_v[2] <= wfm && wfm_set == m1.a[DS+3:4] && d1_mj[wfm_way];
 	mc_be[0] <= dwq_be; mc_w[0] <= dwq_word;
 	mc_be[1] <= dw_be;  mc_w[1] <= dw_word;
 	mc_be[2] <= wfm_be; mc_w[2] <= wfm_word;
 	h2 = dq2;
-	if (dw && dw_src == 2'd0 && dw_set == m2.r.a[10:4] && dw_way == m2.x.way)
+	if (dw && dw_src == 2'd0 && dw_set == m2.r.a[DS+3:4] && dw_way == m2.x.way)
 		h2 = mrg2(h2, m2.r.a[3:2], dw_be, dw_word);
-	if (wfm && wfm_set == m2.r.a[10:4] && wfm_way == m2.x.way)
+	if (wfm && wfm_set == m2.r.a[DS+3:4] && wfm_way == m2.x.way)
 		h2 = mrg2(h2, m2.r.a[3:2], wfm_be, wfm_word);
 	dqh2 <= h2;
 	dq_new <= adv_dc1;
@@ -558,19 +554,20 @@ ap68060_atc #(.SAME_SEARCH(0)) datc (
 // translation and cache tag compare of a lookup
 //--------------------------------------------------------------------------
 function automatic xres_t xlate(input logic [31:0] la, input logic s, input logic wr,
-                                input logic alt,
+                                input logic alt, input logic mapped,
                                 input logic hitv, input atce_t e,
-                                input logic [20:0] t0, input logic [20:0] t1,
-                                input logic [20:0] t2, input logic [20:0] t3,
+                                input logic [27-DS:0] t0, input logic [27-DS:0] t1,
+                                input logic [27-DS:0] t2, input logic [27-DS:0] t3,
                                 input logic [3:0] valid);
 	xres_t x;
 	logic tt0, tt1;
-	logic [20:0] tg;
+	logic [27-DS:0] tg;
 	x = '0;
-	tt0 = ttr_hit(dtt0, la, s);
-	tt1 = ttr_hit(dtt1, la, s);
-	if (alt) begin
-		// an alternate address space (MOVES with SFC/DFC 0, 3, 4, 7): the
+	tt0 = cf_acr_hit(dtt0, la, s);
+	tt1 = cf_acr_hit(dtt1, la, s);
+	if (alt || mapped) begin
+		// Already translated accesses bypass ACR lookup and the cache.
+		// For an alternate address space (MOVES with SFC/DFC 0, 3, 4, 7) the
 		// address is physical, untranslated (MC68060UM 4.2.5), and the
 		// access implicitly noncachable (7.7.1), UPA 0 (table 7-2)
 		x.ok  = 1'b1;
@@ -582,9 +579,9 @@ function automatic xres_t xlate(input logic [31:0] la, input logic s, input logi
 		x.ok  = 1'b1;
 		x.pa  = la;
 		x.cm  = tt0 ? dtt0[6:5] : dtt1[6:5];
-		x.upa = tt0 ? dtt0[9:8] : dtt1[9:8];
-		x.flt = wr && (tt0 ? dtt0[2] : dtt1[2]);
-		x.why = FSLW_TTR | FSLW_WP;
+		x.flt = (!s && (tt0 ? dtt0[3] : dtt1[3])) ||
+		        (wr && (tt0 ? dtt0[2] : dtt1[2]));
+		x.why = FSLW_TTR | ((!s && (tt0 ? dtt0[3] : dtt1[3])) ? FSLW_SP : FSLW_WP);
 	end
 	else if (!tc_e) begin
 		// the default transparent translation (MC68060UM 4.1.2): cache
@@ -610,7 +607,7 @@ function automatic xres_t xlate(input logic [31:0] la, input logic s, input logi
 		else x.ok = 1'b1;
 	end
 	else x.walk = 1'b1;
-	tg = x.pa[31:11];
+	tg = x.pa[31:DS+4];
 	if (x.ok && !x.flt) begin
 		if (valid[0] && t0 == tg) begin x.hit = 1'b1; x.way = 2'd0; end
 		if (valid[1] && t1 == tg) begin x.hit = 1'b1; x.way = 2'd1; end
@@ -632,7 +629,7 @@ wire  [1:0] m2_rw  = (m2.r.mem == M_LD) ? 2'b10 : (m2.r.mem == M_ST) ? 2'b01 : 2
 logic       d1_hit;
 logic [1:0] d1_way;
 xres_t      x_dc1r;            // xlate's own result for DC1
-always_comb x_dc1r = xlate(m1.a, m1.smode, m1_wr, fc_tt(m1.fc) == TT_ALT, atc_hit, atc_e,
+always_comb x_dc1r = xlate(m1.a, m1.smode, m1_wr, fc_tt(m1.fc) == TT_ALT, m1.mapped, atc_hit, atc_e,
                           tq_a[0], tq_a[1], tq_a[2], tq_a[3], lvd_q);
 logic [3:0] d1_mj;            // the matching way, one-hot (for the line select)
 // whether DC1's address is used untranslated (alternate space, a TTR,
@@ -641,12 +638,12 @@ logic [3:0] d1_mj;            // the matching way, one-hot (for the line select)
 logic       m1_tp;
 function automatic logic transp_of(input logic [31:0] a, input logic s, input logic [2:0] fc,
                                    input logic [1:0] ack);
-	transp_of = (fc_tt(fc) == TT_ALT) || ttr_hit(dtt0, a, s) || ttr_hit(dtt1, a, s) ||
+	transp_of = (fc_tt(fc) == TT_ALT) || cf_acr_hit(dtt0, a, s) || cf_acr_hit(dtt1, a, s) ||
 	            !tc_e_n || (ack != 2'd0);
 endfunction
 always_comb begin
 	logic        transp;
-	logic [20:0] tq [4];
+	logic [27-DS:0] tq [4];
 	logic  [3:0] mj;
 	tq[0] = tq_a[0]; tq[1] = tq_a[1]; tq[2] = tq_a[2]; tq[3] = tq_a[3];
 	transp = m1_tp;
@@ -654,9 +651,9 @@ always_comb begin
 		logic ma;
 		ma = 1'b0;
 		for (int i = 0; i < 4; i++)
-			if (atc_hvd[i] && tq[j] == {atc_wpad[i][19:1], tc_p ? m1.a[12] : atc_wpad[i][0], m1.a[11]})
+			if (atc_hvd[i] && tq[j] == (28-DS)'({atc_wpad[i][19:1], tc_p ? m1.a[12] : atc_wpad[i][0], m1.a[11]} >> (DS-7)))
 				ma = 1'b1;
-		mj[j] = lvd_q[j] && (transp ? (tq[j] == m1.a[31:11]) : ma);
+		mj[j] = lvd_q[j] && (transp ? (tq[j] == m1.a[31:DS+4]) : ma);
 	end
 	if (DC1_ATC) begin
 		d1_hit = |mj;
@@ -680,7 +677,7 @@ wire sim_es_i  = (e_st == E_IDLE);
 logic sim_xchk = 1'b0;        // (the bench fails the run on it)
 always_ff @(posedge clk) begin
 	xres_t xo;
-	xo = xlate(m1.a, m1.smode, m1_wr, fc_tt(m1.fc) == TT_ALT, atc_hit, atc_e,
+	xo = xlate(m1.a, m1.smode, m1_wr, fc_tt(m1.fc) == TT_ALT, m1.mapped, atc_hit, atc_e,
 	           tq_a[0], tq_a[1], tq_a[2], tq_a[3], lvd_q);
 	// (while the engine steals the ATC's main port, xlate sees its address,
 	// not DC1's: DC1 waits then)
@@ -710,7 +707,7 @@ always_comb begin
 end
 wire  [4:0] m1_end   = {1'b0, m1.a[3:0]} + {2'b00, nbytes(m1.msz)};
 wire        m1_split = (m1.msz != SZ_Q) && (m1_end > 5'd16);
-wire  [7:0] lsd_q    = lsd[m1.a[10:4]];
+wire  [7:0] lsd_q    = lsd[m1.a[DS+3:4]];
 wire  [3:0] ldd_q    = lsd_q[7:4];
 // a write-through access to a dirty line goes to the engine (it is pushed)
 // (the dirty bits picked by the one-hot match, not the encoded way)
@@ -742,12 +739,14 @@ wire hz = st_line(m3, m2_line) || st_line(m4, m2_line);
 // a plain store within one line is compared by bytes, anything else (RMW,
 // split, MOVE16) by the line
 wire [15:0] m2_bm = bmask(m2.r.a[3:0], nbytes(m2.r.msz));
-function automatic logic st_byte(input mrec_t m);
-	st_byte = st_line(m, m2_line) &&
+// Include both load inputs in the continuous assignment's sensitivity.
+// A stalled older store can remain unchanged as a new load reaches DC2.
+function automatic logic st_byte(input mrec_t m, input logic [27:0] line_in, input logic [15:0] mask_in);
+	st_byte = st_line(m, line_in) &&
 	          (m.r.mem == M_RMW || m.split || m.r.msz == SZ_Q ||
-	           (bmask(m.x.pa[3:0], nbytes(m.r.msz)) & m2_bm) != 16'd0);
+	           (bmask(m.x.pa[3:0], nbytes(m.r.msz)) & mask_in) != 16'd0);
 endfunction
-wire hzf = st_byte(m3) || st_byte(m4);
+wire hzf = st_byte(m3, m2_line, m2_bm) || st_byte(m4, m2_line, m2_bm);
 // any store older than the DC2 uop not yet performed: a table walk for the
 // DC2 uop must see it (the program may just have written a descriptor)
 wire st_older = (m3.r.v && (m3.r.mem == M_ST || m3.r.mem == M_RMW)) ||
@@ -757,7 +756,7 @@ wire st_older = (m3.r.v && (m3.r.mem == M_ST || m3.r.mem == M_RMW)) ||
 logic m1_stale;
 
 // (a store that left WB is still being written this cycle: dw)
-wire fast_now = m2.r.v && m2.fast && !hzf && !(dw && !dwp && dw_set == m2.r.a[10:4]);
+wire fast_now = m2.r.v && m2.fast && !hzf && !(dw && !dwp && dw_set == m2.r.a[DS+3:4]);
 // (the operand from DC2's two long words: its bytes start at a[1:0] of the
 // first; a split load's bytes past the line are masked by its user)
 wire [31:0] fast_data = take({dq2, 64'd0}, {2'd0, m2.r.a[1:0]}, nbytes(m2.r.msz));
@@ -836,14 +835,14 @@ logic  [2:0] bo_pn;               // bytes in the piece on the bus
 logic [31:0] bo_pa;               // address of the piece on the bus
 
 // fill/push state
-logic  [6:0] f_set;
+logic  [DS-1:0] f_set;
 // the dirty RAM's one read: the snoop's compare, the scan's set, else the
 // fill/push set
 // (the dirty bits share the valid copy's read: the states that read
 // one and not the other are given the other's set)
 always_comb ld_ra = lv_ra;
 logic  [1:0] f_way;
-logic [20:0] f_tag;
+logic [27-DS:0] f_tag;
 logic        pv_v;                // push buffer holds a dirty line
 logic [127:0] pv_line;
 logic [27:0] pv_lpa;              // its line address
@@ -857,7 +856,7 @@ logic [127:0] mv_line;            // MOVE16 line buffer
 assign dw_wdata = (dw_src == 2'd1) ? bo_line : (dw_src == 2'd2) ? pv_line : {4{dw_word}};
 
 // maintenance scan
-logic  [8:0] ms_i;                // set*4 + way
+logic  [DS+1:0] ms_i;                // set*4 + way
 
 // table walk state
 typedef enum logic [1:0] { TW_ROOT, TW_PTR, TW_PAGE, TW_IND } twl_t;
@@ -909,12 +908,12 @@ function automatic logic [1:0] victim(input logic [3:0] valid, input logic [1:0]
 endfunction
 
 // a line targeted by a store still in EX/WB is never evicted
-function automatic logic store_holds(input logic [6:0] set, input logic [1:0] way,
+function automatic logic store_holds(input logic [DS-1:0] set, input logic [1:0] way,
                                      input mrec_t a, input mrec_t b);
 	store_holds = (a.r.v && (a.r.mem == M_ST || a.r.mem == M_RMW) && a.x.hit &&
-	               a.x.pa[10:4] == set && a.x.way == way) ||
+	               a.x.pa[DS+3:4] == set && a.x.way == way) ||
 	              (b.r.v && (b.r.mem == M_ST || b.r.mem == M_RMW) && b.x.hit &&
-	               b.x.pa[10:4] == set && b.x.way == way);
+	               b.x.pa[DS+3:4] == set && b.x.way == way);
 endfunction
 
 // FSLW of an access error (MC68060UM figure 8-6; the SIZE coding is the
@@ -947,7 +946,7 @@ wire wb_fast = wb_st && !m4.split && m4.x.ok && !m4.x.flt && m4.x.hit &&
 wire  [31:0] wbf_word = lanes32(lalign(st_data, m4.r.msz), m4.r.a[1:0]);
 wire  [15:0] wbf_be   = bmask(m4.r.a[3:0], nbytes(m4.r.msz));
 assign wfm      = wb_fast && !sn_frz;
-assign wfm_set  = m4.x.pa[10:4];
+assign wfm_set  = m4.x.pa[DS+3:4];
 assign wfm_way  = m4.x.way;
 assign wfm_be   = wbf_be;
 assign wfm_word = wbf_word;
@@ -963,7 +962,7 @@ wire  [31:0] wfs_acc = lalign(st_data, m4.r.msz);
 
 // a fast load behind an older store to its line waits for it (merged into
 // its copy) instead of taking the engine
-wire fast_wait = m2.r.v && m2.fast && (hzf || (dw && !dwp && dw_set == m2.r.a[10:4]));
+wire fast_wait = m2.r.v && m2.fast && (hzf || (dw && !dwp && dw_set == m2.r.a[DS+3:4]));
 // (not while an older store is in EX: it reaches WB, which has the engine
 // first, before DC2's job -- the bus sees a store before a younger load's
 // access, whatever the timing)
@@ -1207,7 +1206,7 @@ always_ff @(posedge clk) begin
 		// the valid/dirty write port: at most one writer per cycle (the
 		// WB fast store runs only with the engine idle, the snoop port
 		// only with it frozen), applied at the end of this block
-		logic [6:0] vp_set;
+		logic [DS-1:0] vp_set;
 		logic [3:0] vp_wm;               // ways written
 		logic       vp_lwe, vp_lv;       // valid: write, value
 		logic       vp_dwe, vp_dv;       // dirty: write, value
@@ -1226,17 +1225,18 @@ always_ff @(posedge clk) begin
 			m1.lock    <= dm_lock;
 			m1.locke   <= dm_locke;
 			m1.smode   <= dm_super;
+			m1.mapped  <= dm_mapped;
 			m1.noalloc <= dm_noalloc;
 			m1.ack     <= dm_ack;
 			m1_tp      <= transp_of(dm_va, dm_super, dm_fc, dm_ack);
 			m1_aset    <= tc_p ? dm_va[16:13] : dm_va[15:12];
-			m1_stale   <= (dw && dw_src != 2'd0 && dw_set == dm_va[10:4]) || !e_quiet;
+			m1_stale   <= (dw && dw_src != 2'd0 && dw_set == dm_va[DS+3:4]) || !e_quiet;
 		end
 		else begin
 			if (adv_dc1) m1.v <= 1'b0;
 			m1_tp <= transp_of(m1.a, m1.smode, m1.fc, m1.ack);
 			m1_aset <= tc_p ? m1.a[16:13] : m1.a[15:12];
-			if ((dw && dw_src != 2'd0 && dw_set == m1.a[10:4]) || !e_quiet) m1_stale <= 1'b1;
+			if ((dw && dw_src != 2'd0 && dw_set == m1.a[DS+3:4]) || !e_quiet) m1_stale <= 1'b1;
 			// held, the RAMs and the ATC read DC1's own set again every
 			// clock (la_alt): a clock with the engine quiet and no write to
 			// that set makes the lookup good again from the next one
@@ -1248,19 +1248,19 @@ always_ff @(posedge clk) begin
 			m2.x     <= x_dc1;
 			m2.split <= m1_split;
 			m2.x1    <= '0;
-			m2.fast  <= m1_fast && !m1_stale && !(dw && dw_src != 2'd0 && dw_set == m1.a[10:4]) &&
+			m2.fast  <= m1_fast && !m1_stale && !(dw && dw_src != 2'd0 && dw_set == m1.a[DS+3:4]) &&
 			            (e_st == E_IDLE);
 			// (a store reads nothing: the copy's state does not matter; its
 			// first part's lookup is trusted as the general path does)
 			m2.sfast <= m1_sfast && (m1.mem == M_ST ||
-			            (!m1_stale && !(dw && dw_src != 2'd0 && dw_set == m1.a[10:4]) &&
+			            (!m1_stale && !(dw && dw_src != 2'd0 && dw_set == m1.a[DS+3:4]) &&
 			             (e_st == E_IDLE)));
 		end
 		else begin
 			if (adv_dc2) m2.r.v <= 1'b0;
-			if ((dw && dw_src != 2'd0 && dw_set == m2.r.a[10:4]) || (e_st != E_IDLE)) m2.fast <= 1'b0;
+			if ((dw && dw_src != 2'd0 && dw_set == m2.r.a[DS+3:4]) || (e_st != E_IDLE)) m2.fast <= 1'b0;
 			// its own split lookup (a read) leaves the copy as it was
-			if (((dw && dw_src != 2'd0 && dw_set == m2.r.a[10:4]) || !e_quiet) && m2.r.mem != M_ST)
+			if (((dw && dw_src != 2'd0 && dw_set == m2.r.a[DS+3:4]) || !e_quiet) && m2.r.mem != M_ST)
 				m2.sfast <= 1'b0;
 		end
 
@@ -1280,12 +1280,12 @@ always_ff @(posedge clk) begin
 		//--------------------------------------------------------------
 		if (wb_fast && !sn_frz) begin
 			dw      <= 1'b1;
-			dw_set  <= m4.x.pa[10:4];
+			dw_set  <= m4.x.pa[DS+3:4];
 			dw_way  <= m4.x.way;
 			dw_be   <= wbf_be;
 			dw_src  <= 2'd0;
 			dw_word <= wbf_word;
-			vp_set = m4.x.pa[10:4]; vp_wm[m4.x.way] = 1'b1; vp_dwe = 1'b1; vp_dv = 1'b1;
+			vp_set = m4.x.pa[DS+3:4]; vp_wm[m4.x.way] = 1'b1; vp_dwe = 1'b1; vp_dv = 1'b1;
 			// answered this cycle: kept only if WB does not move
 			st_rdy_r   <= !adv_wb;
 			st_fault_r <= 1'b0;
@@ -1293,24 +1293,24 @@ always_ff @(posedge clk) begin
 		end
 		if (wb_fs && !sn_frz) begin
 			dw      <= 1'b1;
-			dw_set  <= m4.x.pa[10:4];
+			dw_set  <= m4.x.pa[DS+3:4];
 			dw_way  <= m4.x.way;
 			dw_be   <= bmask(m4.r.a[3:0], wfs_n0);
 			dw_src  <= 2'd0;
 			dw_word <= lanes32(wfs_acc, m4.r.a[1:0]);
-			vp_set = m4.x.pa[10:4]; vp_wm[m4.x.way] = 1'b1; vp_dwe = 1'b1; vp_dv = 1'b1;
+			vp_set = m4.x.pa[DS+3:4]; vp_wm[m4.x.way] = 1'b1; vp_dwe = 1'b1; vp_dv = 1'b1;
 			wfs_p1  <= 1'b1;
 		end
 		if (wfs_p1 && !sn_frz) begin
 			wfs_p1 <= 1'b0;
 			if (m4.x1.hit) begin
 				dw      <= 1'b1;
-				dw_set  <= m4.x1.pa[10:4];
+				dw_set  <= m4.x1.pa[DS+3:4];
 				dw_way  <= m4.x1.way;
 				dw_be   <= bmask(4'd0, nbytes(m4.r.msz) - wfs_n0);
 				dw_src  <= 2'd0;
 				dw_word <= lanes32(wfs_acc << (8 * wfs_n0), 2'd0);
-				vp_set = m4.x1.pa[10:4]; vp_wm[m4.x1.way] = 1'b1; vp_dwe = 1'b1; vp_dv = 1'b1;
+				vp_set = m4.x1.pa[DS+3:4]; vp_wm[m4.x1.way] = 1'b1; vp_dwe = 1'b1; vp_dv = 1'b1;
 				st_rdy_r   <= !adv_wb;
 				st_fault_r <= 1'b0;
 				e_wst_done <= !adv_wb;
@@ -1373,7 +1373,7 @@ always_ff @(posedge clk) begin
 				steal  <= 1'b1;
 				st_la  <= {m2.r.a[31:4] + 28'd1, 4'd0};
 				st_fc2 <= m2.r.smode;
-				st_set <= m2.r.a[10:4] + 7'd1;
+				st_set <= m2.r.a[DS+3:4] + 1'b1;
 				e_st   <= E_SP_W;
 			end
 			else
@@ -1393,7 +1393,7 @@ always_ff @(posedge clk) begin
 			else if (!e_kill && m2.sfast && m2.r.mem == M_LD && e_x.ok && !e_x.flt && !e_x.walk &&
 			    e_x.hit && !e_x.cm[1] &&
 			    !hz && !st_line(m3, e_x.pa[31:4]) && !st_line(m4, e_x.pa[31:4]) &&
-			    !sp_dw && !(dw && (dw_set == m2.r.a[10:4] || dw_set == st_set))) begin
+			    !sp_dw && !(dw && (dw_set == m2.r.a[DS+3:4] || dw_set == st_set))) begin
 				// the first part from DC2's copy, the rest from the stolen read
 				// (DC2's bytes are fast_data's: its low bytes, past the
 				// line, give way to the stolen read's)
@@ -1412,7 +1412,7 @@ always_ff @(posedge clk) begin
 		E_SP_2: begin
 			xres_t x;
 			x  = xlate({m2.r.a[31:4] + 28'd1, 4'd0}, m2.r.smode, (m2.r.mem != M_LD),
-			           fc_tt(m2.r.fc) == TT_ALT, atc_hit, atc_e,
+			           fc_tt(m2.r.fc) == TT_ALT, m2.r.mapped, atc_hit, atc_e,
 			           tq_a[0], tq_a[1], tq_a[2], tq_a[3], lve_q);
 			// the second part's translation and lookup, registered (the
 			// decision and the data next cycle; the RAM keeps reading the
@@ -1426,7 +1426,7 @@ always_ff @(posedge clk) begin
 			steal  <= 1'b1;
 			st_la  <= e_va;
 			st_fc2 <= m2.r.smode;
-			st_set <= e_va[10:4];
+			st_set <= e_va[DS+3:4];
 			e_st   <= E_S_XLW;
 		end
 		E_S_XLW: e_st <= E_S_XL2;      // the RAMs register the stolen address
@@ -1434,7 +1434,7 @@ always_ff @(posedge clk) begin
 			xres_t x;
 			// after a search: its result, not the ATC's (a failed search
 			// leaves no entry, nor does one in the no-allocate mode)
-			x = xlate(e_va, m2.r.smode, (m2.r.mem != M_LD), fc_tt(m2.r.fc) == TT_ALT,
+			x = xlate(e_va, m2.r.smode, (m2.r.mem != M_LD), fc_tt(m2.r.fc) == TT_ALT, m2.r.mapped,
 			          atc_hit || tw_use,
 			          tw_use ? tw_e : atc_e, tq_a[0], tq_a[1], tq_a[2], tq_a[3], lve_q);
 			if (tw_use && tw_fail) begin
@@ -1538,7 +1538,7 @@ always_ff @(posedge clk) begin
 				// write replaces all of it) -- unless the data cache is
 				// disabled, which leaves its contents alone (5.3)
 				if (e_x.hit && dc_en) begin
-					vp_set = e_va[10:4]; vp_wm[e_x.way] = 1'b1;
+					vp_set = e_va[DS+3:4]; vp_wm[e_x.way] = 1'b1;
 					vp_lwe = 1'b1; vp_lv = 1'b0; vp_dwe = 1'b1; vp_dv = 1'b0;
 					e_x.hit <= 1'b0;
 				end
@@ -1547,8 +1547,8 @@ always_ff @(posedge clk) begin
 			else if (m2.r.mem == M_ST) begin
 				// a store: a copyback miss allocates the line for WB
 				if (alloc && e_x.cm == 2'b01 && !e_x.hit) begin
-					f_set  <= e_va[10:4];
-					f_tag  <= e_x.pa[31:11];
+					f_set  <= e_va[DS+3:4];
+					f_tag  <= e_x.pa[31:DS+4];
 					f_way  <= victim(lve_q, rrc, dc_foc);
 					e_sret <= E_S_XL;
 					e_st   <= E_FILL;
@@ -1565,7 +1565,7 @@ always_ff @(posedge clk) begin
 				else if (e_x.cm == 2'b00 && ld_q[e_x.way]) begin
 					// a write-through read hit on a dirty line: the line is
 					// pushed and stays valid (MC68060UM 5.5.3), then read
-					f_set   <= e_va[10:4];
+					f_set   <= e_va[DS+3:4];
 					f_way   <= e_x.way;
 					pv_keep <= 1'b1;
 					e_sret  <= E_S_ACT;
@@ -1580,8 +1580,8 @@ always_ff @(posedge clk) begin
 				e_st  <= E_IDLE;
 			end
 			else if (alloc && rd && !e_x.hit) begin
-				f_set  <= e_va[10:4];
-				f_tag  <= e_x.pa[31:11];
+				f_set  <= e_va[DS+3:4];
+				f_tag  <= e_x.pa[31:DS+4];
 				f_way  <= victim(lve_q, rrc, dc_foc);
 				e_sret <= E_S_XL;
 				e_st   <= E_FILL;
@@ -1593,7 +1593,7 @@ always_ff @(posedge clk) begin
 				// With the data cache disabled (CACR.EDC clear, CDIS) the
 				// cache's contents are left alone (5.3)
 				if (e_x.hit && dc_en && (m2.r.lock || e_x.cm[1] || move16)) begin
-					f_set  <= e_va[10:4];
+					f_set  <= e_va[DS+3:4];
 					f_way  <= e_x.way;
 					pv_keep <= 1'b0;
 					e_sret <= E_S_ACT;
@@ -1628,7 +1628,7 @@ always_ff @(posedge clk) begin
 		E_S_RD: begin
 			// read the line through the stolen data port
 			steal  <= 1'b1;
-			st_set <= e_va[10:4];
+			st_set <= e_va[DS+3:4];
 			e_st   <= E_S_RDW;
 		end
 		E_S_RDW: e_st <= E_S_RD2;
@@ -1707,7 +1707,7 @@ always_ff @(posedge clk) begin
 				// one too (5.4.2, 5.7.2): a line it hits is pushed if dirty
 				// and invalidated before the bus write -- unless the data
 				// cache is disabled, which leaves its contents alone (5.3)
-				f_set   <= e_va[10:4];
+				f_set   <= e_va[DS+3:4];
 				f_way   <= e_x.way;
 				pv_keep <= 1'b0;
 				e_x.hit <= 1'b0;
@@ -1717,7 +1717,7 @@ always_ff @(posedge clk) begin
 			else if (upd && e_x.cm == 2'b00 && ld_q[e_x.way]) begin
 				// a write-through write hit on a dirty line: the line is
 				// pushed first, staying valid (MC68060UM 5.5.4)
-				f_set   <= e_va[10:4];
+				f_set   <= e_va[DS+3:4];
 				f_way   <= e_x.way;
 				pv_keep <= 1'b1;
 				e_sret  <= E_W_PART;
@@ -1726,14 +1726,14 @@ always_ff @(posedge clk) begin
 			else begin
 			if (upd) begin
 				dw      <= 1'b1;
-				dw_set  <= e_va[10:4];
+				dw_set  <= e_va[DS+3:4];
 				dw_way  <= e_x.way;
 				dw_be   <= be;
 				dw_src  <= 2'd0;
 				dw_word <= lanes32(e_acc, e_va[1:0]);
 				if (e_x.cm == 2'b01)
 					if (be != 16'd0) begin
-						vp_set = e_va[10:4]; vp_wm[e_x.way] = 1'b1; vp_dwe = 1'b1; vp_dv = 1'b1;
+						vp_set = e_va[DS+3:4]; vp_wm[e_x.way] = 1'b1; vp_dwe = 1'b1; vp_dv = 1'b1;
 					end
 			end
 			if (upd && e_x.cm == 2'b01) begin
@@ -1843,7 +1843,7 @@ always_ff @(posedge clk) begin
 					end
 					else begin
 						// scan one set (line), or every set (page, all)
-						ms_i <= (mt_scope == 2'd1) ? {mt_addr[10:4], 2'b00} : 9'd0;
+						ms_i <= (mt_scope == 2'd1) ? {mt_addr[DS+3:4], 2'b00} : 9'd0;
 						e_st <= E_M_SCAN;
 					end
 				end
@@ -1853,8 +1853,8 @@ always_ff @(posedge clk) begin
 			// every line invalid, a set a cycle (CINVA; and after reset)
 			vp_set = clr_i; vp_wm = 4'hF;
 			vp_lwe = 1'b1; vp_lv = 1'b0;
-			clr_i <= clr_i + 7'd1;
-			if (clr_i == 7'd127) begin
+			clr_i <= clr_i + 1'b1;
+			if (&clr_i) begin
 				clr_rst <= 1'b0;
 				e_st    <= clr_rst ? E_IDLE : E_M_IC;
 			end
@@ -1882,10 +1882,10 @@ always_ff @(posedge clk) begin
 			// TTRs and ATC for DFC 2 and 6.)
 			logic t0, t1, it0, it1, hitt, wpt, isp;
 			isp = 1'b0;
-			t0  = ttr_hit(dtt0, mt_addr, mt_fc[2]);
-			t1  = ttr_hit(dtt1, mt_addr, mt_fc[2]);
-			it0 = ttr_hit(itt0, mt_addr, mt_fc[2]);
-			it1 = ttr_hit(itt1, mt_addr, mt_fc[2]);
+			t0  = cf_acr_hit(dtt0, mt_addr, mt_fc[2]);
+			t1  = cf_acr_hit(dtt1, mt_addr, mt_fc[2]);
+			it0 = cf_acr_hit(itt0, mt_addr, mt_fc[2]);
+			it1 = cf_acr_hit(itt1, mt_addr, mt_fc[2]);
 			hitt = isp ? (it0 || it1) : (t0 || t1);
 			wpt  = isp ? (it0 ? itt0[2] : itt1[2]) : (t0 ? dtt0[2] : dtt1[2]);
 			mt_pa   <= mt_addr;
@@ -1932,10 +1932,10 @@ always_ff @(posedge clk) begin
 			e_st <= E_M_DONE;
 		end
 		E_M_SCAN: begin
-			tset_b <= ms_i[8:2];
+			tset_b <= ms_i[DS+1:2];
 			steal  <= 1'b1;
-			st_set <= ms_i[8:2];
-			sc_set <= ms_i[8:2];
+			st_set <= ms_i[DS+1:2];
+			sc_set <= ms_i[DS+1:2];
 			e_st   <= E_M_SCANW;
 		end
 		E_M_SCANW: begin
@@ -1945,12 +1945,14 @@ always_ff @(posedge clk) begin
 			e_st <= E_M_SCAN2;
 		end
 		E_M_SCAN2: begin
-			logic [6:0] s; logic [1:0] w; logic m;
-			s = ms_i[8:2]; w = ms_i[1:0];
+			logic [DS-1:0] s; logic [1:0] w; logic m;
+			logic [27:0] scan_line;
+			s = ms_i[DS+1:2]; w = ms_i[1:0];
+			scan_line = {tq_b[w], s};
 			m = sc_lv[w] && ((mt_scope == 2'd3) ||
-			                 (mt_scope == 2'd1 && tq_b[w] == mt_addr[31:11]) ||
-			                 (mt_scope == 2'd2 && (tc_p ? tq_b[w][20:2] == mt_addr[31:13]
-			                                            : tq_b[w][20:1] == mt_addr[31:12])));
+			                 (mt_scope == 2'd1 && tq_b[w] == mt_addr[31:DS+4]) ||
+			                 (mt_scope == 2'd2 && (tc_p ? scan_line[27:9] == mt_addr[31:13]
+			                                            : scan_line[27:8] == mt_addr[31:12])));
 			if (m && mt_op == MT_CPUSH && sc_ld[w]) begin
 				// push (invalidated with the push, unless CACR.DPI)
 				f_set   <= s;
@@ -1964,9 +1966,9 @@ always_ff @(posedge clk) begin
 					vp_set = s; vp_wm[w] = 1'b1;
 					vp_lwe = 1'b1; vp_lv = 1'b0; vp_dwe = 1'b1; vp_dv = 1'b0;
 				end
-				if ((mt_scope == 2'd1 && w == 2'd3) || ms_i == 9'h1FF) e_st <= E_M_IC;
+				if ((mt_scope == 2'd1 && w == 2'd3) || (&ms_i)) e_st <= E_M_IC;
 				else begin
-					ms_i <= ms_i + 9'd1;
+					ms_i <= ms_i + 1'b1;
 					e_st <= (w == 2'd3) ? E_M_SCAN : E_M_SCAN2;
 				end
 			end
@@ -2472,12 +2474,12 @@ always_ff @(posedge clk) begin
 		// same set would miss it: present the set once more
 		SN_A:    if (!dw && !tw_b) sn_ph <= SN_B;
 		SN_B: begin
-			logic [6:0] s;
+			logic [DS-1:0] s;
 			logic h; logic [1:0] w;
-			s = sn_pa[10:4];
+			s = sn_pa[DS+3:4];
 			h = 1'b0; w = 2'd0;
 			for (int i = 0; i < 4; i++)
-				if (lve_q[i] && tq_a[i] == sn_pa[31:11]) begin h = 1'b1; w = 2'(i); end
+				if (lve_q[i] && tq_a[i] == sn_pa[31:DS+4]) begin h = 1'b1; w = 2'(i); end
 			sn_way <= w;
 			sn_look <= 1'b1;
 			// (CACR.DPI keeps a pushed line valid: a way and a push can
@@ -2510,8 +2512,8 @@ always_ff @(posedge clk) begin
 			sn_ph <= SN_H;
 		end
 		SN_H: begin
-			logic [6:0] s;
-			s = sn_pa[10:4];
+			logic [DS-1:0] s;
+			s = sn_pa[DS+3:4];
 			// (a line found in a way is invalidated below)
 			if (sn_inv && sn_pvm) pv_v <= 1'b0;
 			if (sn_inv && sn_bom) bo_cancel <= 1'b1;
@@ -2540,10 +2542,10 @@ always_ff @(posedge clk) begin
 		// way) or a fast invalidation (F)
 		begin
 			logic       iv;
-			logic [6:0] iv_s;
+			logic [DS-1:0] iv_s;
 			logic [1:0] iv_w;
 			iv   = (sn_ph == SN_H && sn_inv && sn_src == 2'd0) || sn_ph == SN_F;
-			iv_s = (sn_ph == SN_F) ? sf_set : sn_pa[10:4];
+			iv_s = (sn_ph == SN_F) ? sf_set : sn_pa[DS+3:4];
 			iv_w = (sn_ph == SN_F) ? sf_way : sn_way;
 			if (iv) begin
 				vp_set = iv_s; vp_wm[iv_w] = 1'b1;
@@ -2563,30 +2565,30 @@ always_ff @(posedge clk) begin
 		// set, whatever the way: its way and translation come late, and its
 		// set is the untranslated page offset; a lost hit sends the access
 		// to the engine, which looks the line up again)
-		if (vp_lwe && !vp_lv && (|vp_wm) && adv_dc1 && m1.a[10:4] == vp_set) m2.x.hit <= 1'b0;
+		if (vp_lwe && !vp_lv && (|vp_wm) && adv_dc1 && m1.a[DS+3:4] == vp_set) m2.x.hit <= 1'b0;
 		if (vp_lwe && !vp_lv) begin
 			for (int j = 0; j < 4; j++) if (vp_wm[j]) begin
 				if (!adv_dc1) begin
-					if (m2.x.hit && m2.x.pa[10:4] == vp_set && m2.x.way == 2'(j)) m2.x.hit <= 1'b0;
-					if (m2.x1.hit && m2.x1.pa[10:4] == vp_set && m2.x1.way == 2'(j)) m2.x1.hit <= 1'b0;
+					if (m2.x.hit && m2.x.pa[DS+3:4] == vp_set && m2.x.way == 2'(j)) m2.x.hit <= 1'b0;
+					if (m2.x1.hit && m2.x1.pa[DS+3:4] == vp_set && m2.x1.way == 2'(j)) m2.x1.hit <= 1'b0;
 				end
 				if (adv_dc2) begin
-					if (m2.x.hit && m2.x.pa[10:4] == vp_set && m2.x.way == 2'(j)) m3.x.hit <= 1'b0;
-					if (m2.x1.hit && m2.x1.pa[10:4] == vp_set && m2.x1.way == 2'(j)) m3.x1.hit <= 1'b0;
+					if (m2.x.hit && m2.x.pa[DS+3:4] == vp_set && m2.x.way == 2'(j)) m3.x.hit <= 1'b0;
+					if (m2.x1.hit && m2.x1.pa[DS+3:4] == vp_set && m2.x1.way == 2'(j)) m3.x1.hit <= 1'b0;
 				end
 				else begin
-					if (m3.x.hit && m3.x.pa[10:4] == vp_set && m3.x.way == 2'(j)) m3.x.hit <= 1'b0;
-					if (m3.x1.hit && m3.x1.pa[10:4] == vp_set && m3.x1.way == 2'(j)) m3.x1.hit <= 1'b0;
+					if (m3.x.hit && m3.x.pa[DS+3:4] == vp_set && m3.x.way == 2'(j)) m3.x.hit <= 1'b0;
+					if (m3.x1.hit && m3.x1.pa[DS+3:4] == vp_set && m3.x1.way == 2'(j)) m3.x1.hit <= 1'b0;
 				end
 				if (adv_ex) begin
-					if (m3.x.hit && m3.x.pa[10:4] == vp_set && m3.x.way == 2'(j)) m4.x.hit <= 1'b0;
-					if (m3.x1.hit && m3.x1.pa[10:4] == vp_set && m3.x1.way == 2'(j)) m4.x1.hit <= 1'b0;
+					if (m3.x.hit && m3.x.pa[DS+3:4] == vp_set && m3.x.way == 2'(j)) m4.x.hit <= 1'b0;
+					if (m3.x1.hit && m3.x1.pa[DS+3:4] == vp_set && m3.x1.way == 2'(j)) m4.x1.hit <= 1'b0;
 				end
 				else begin
-					if (m4.x.hit && m4.x.pa[10:4] == vp_set && m4.x.way == 2'(j)) m4.x.hit <= 1'b0;
-					if (m4.x1.hit && m4.x1.pa[10:4] == vp_set && m4.x1.way == 2'(j)) m4.x1.hit <= 1'b0;
+					if (m4.x.hit && m4.x.pa[DS+3:4] == vp_set && m4.x.way == 2'(j)) m4.x.hit <= 1'b0;
+					if (m4.x1.hit && m4.x1.pa[DS+3:4] == vp_set && m4.x1.way == 2'(j)) m4.x1.hit <= 1'b0;
 				end
-				if (e_x.hit && e_x.pa[10:4] == vp_set && e_x.way == 2'(j)) e_x.hit <= 1'b0;
+				if (e_x.hit && e_x.pa[DS+3:4] == vp_set && e_x.way == 2'(j)) e_x.hit <= 1'b0;
 			end
 		end
 
@@ -2674,20 +2676,20 @@ assign lvd_q = lsd_q[3:0];
 wire  [7:0] lse_q = lse[lv_ra];
 assign lve_q = lse_q[3:0];
 always_comb
-	lv_ra = (sn_ph == SN_B)                            ? sn_pa[10:4] :
-	        (e_st == E_SP_2)                           ? m2.r.a[10:4] + 7'd1 :
+	lv_ra = (sn_ph == SN_B)                            ? sn_pa[DS+3:4] :
+	        (e_st == E_SP_2)                           ? m2.r.a[DS+3:4] + 1'b1 :
 	        (e_st == E_S_XL2 || e_st == E_S_ACT ||
-	         e_st == E_W_PART)                         ? e_va[10:4] :
+	         e_st == E_W_PART)                         ? e_va[DS+3:4] :
 	        (e_st == E_M_SCANW || e_st == E_M_SCAN2)   ? sc_set : f_set;
-initial for (int i = 0; i < 128; i++) begin
+initial for (int i = 0; i < (1<<DS); i++) begin
 	lsd[i] = 8'd0; lse[i] = 8'd0; lsw[i] = 8'd0;
 end
 // synthesis translate_off
 // the copies against the flip-flop model (after reset's sweep)
 always_ff @(posedge clk)
-	if (nreset && !clr_rst && (lvd_q != lv[m1.a[10:4]] || lve_q != lv[lv_ra])) begin
+	if (nreset && !clr_rst && (lvd_q != lv[m1.a[DS+3:4]] || lve_q != lv[lv_ra])) begin
 		$display("FAIL: dmu: valid RAM %b/%b, model %b/%b (sets %0d %0d)",
-		         lvd_q, lve_q, lv[m1.a[10:4]], lv[lv_ra], m1.a[10:4], lv_ra);
+		         lvd_q, lve_q, lv[m1.a[DS+3:4]], lv[lv_ra], m1.a[DS+3:4], lv_ra);
 		$finish;
 	end
 // synthesis translate_on

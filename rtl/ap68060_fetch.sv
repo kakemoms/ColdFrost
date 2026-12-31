@@ -4,8 +4,8 @@
 // ap68060_fetch.sv - instruction fetch: I-ATC, instruction cache and the   //
 // instruction queue                                                        //
 //                                                                          //
-// Instruction cache (MC68060UM section 5): 16 Kbytes, four ways of 256     //
-// sets of 16-byte lines, physically tagged (PA31-12; the set is LA11-4),  //
+// ColdFire instruction cache: four ways, 2**IS sets of 16-byte lines.     //
+// The tag retains PA12 for page invalidation at both cache sizes.          //
 // a valid bit per line, replacement by the first invalid way, else a      //
 // 2-bit counter (CACR.FIC, the 1/2-cache mode: ways 0 and 1).  Lines are   //
 // filled by a burst (critical long word first, TBI handled by the BIU,    //
@@ -52,7 +52,7 @@
 
 module ap68060_fetch
 	import ap68060_pkg::*;
-#(parameter int BTB_AW = 8, parameter bit DIRECT_TARGET = 1, localparam int BTB_TW = 30 - BTB_AW)
+#(parameter int IS = 9, parameter int BTB_AW = 8, parameter bit DIRECT_TARGET = 1, localparam int BTB_TW = 30 - BTB_AW)
 (
 	input  logic        clk,
 	input  logic        nreset,
@@ -147,11 +147,6 @@ wire tc_e  = tc[15] && !mdis;
 wire tc_p  = tc[14];
 wire ic_en = cacr[15] && !cdis;
 
-function automatic logic ttr_hit(input logic [31:0] t, input logic [31:0] a,
-                                 input logic s);
-	ttr_hit = t[15] && (((a[31:24] ^ t[31:24]) & ~t[23:16]) == 8'd0) &&
-	          (t[14] || (t[13] == s));
-endfunction
 
 //--------------------------------------------------------------------------
 // queue
@@ -320,25 +315,25 @@ ap68060_atc #(.SAME_SEARCH(0)) iatc (
 // once).  The second is read at the set every write goes to, so it forms
 // the word written (the ways not written keep their bits).  Clearing every
 // line (CINVA, a snooped clear, reset) runs the invalidation over the sets
-(* ramstyle = "MLAB, no_rw_check" *) logic [3:0] ivf [256];
-(* ramstyle = "MLAB, no_rw_check" *) logic [3:0] ivo [256];
+(* ramstyle = "MLAB, no_rw_check" *) logic [3:0] ivf [1<<IS];
+(* ramstyle = "MLAB, no_rw_check" *) logic [3:0] ivo [1<<IS];
 wire   [3:0]   ivf_q, ivo_q;
-logic  [7:0]   ivo_ra;
+logic  [IS-1:0]   ivo_ra;
 logic          inv_rst;         // the invalidation is reset's clear
 // synthesis translate_off
-logic  [3:0]   iv [256];         // (simulation: the flip-flop model, checked)
+logic  [3:0]   iv [1<<IS];         // (simulation: the flip-flop model, checked)
 // synthesis translate_off
-initial for (int i = 0; i < 256; i++) iv[i] = 4'd0;
+initial for (int i = 0; i < (1<<IS); i++) iv[i] = 4'd0;
 // synthesis translate_on
 // synthesis translate_on
 logic  [1:0]   rr;
-logic  [7:0]   c_raddr;
+logic  [IS-1:0]   c_raddr;
 logic          c_we;
-logic  [7:0]   c_waddr;
+logic  [IS-1:0]   c_waddr;
 logic  [1:0]   c_wway;
 logic [19:0]   c_wtag;
 logic          cw_q;              // ... a clock later: the tag read in that clock is stale
-logic  [7:0]   cw_set_q;
+logic  [IS-1:0]   cw_set_q;
 logic  [1:0]   cw_way_q;
 always_ff @(posedge clk) begin
 	cw_q     <= c_we;
@@ -353,11 +348,11 @@ logic  [3:0] m_got;              // ... the long words of it that arrived
 genvar gw;
 generate
 	for (gw = 0; gw < 4; gw++) begin : g_way
-		ap68060_sdp_be #(.AW(8), .NB(16), .OREG(0)) dram (
+		ap68060_sdp_be #(.AW(IS), .NB(16), .OREG(0)) dram (
 			.clk(clk), .we(c_we && c_wway == 2'(gw)), .waddr(c_waddr),
 			.wbe(16'hFFFF), .wdata(m_line), .raddr(c_raddr), .oce(1'b1), .q(cd[gw])
 		);
-		ap68060_sdp_be #(.AW(8), .NB(3), .OREG(0)) tram (
+		ap68060_sdp_be #(.AW(IS), .NB(3), .OREG(0)) tram (
 			.clk(clk), .we(c_we && c_wway == 2'(gw)), .waddr(c_waddr),
 			.wbe(3'b111), .wdata({4'b0000, c_wtag}), .raddr(c_raddr), .oce(1'b1), .q(ct[gw])
 		);
@@ -417,7 +412,7 @@ logic  [1:0] m_way;
 
 // invalidation
 logic        inv_busy, inv_hold, inv_ph;
-logic  [8:0] inv_i;
+logic  [IS:0] inv_i;
 logic        inv_sn;           // the running invalidation is the snooper's
 logic        inv_lbh;          // ... and the line buffer held its line
 logic  [1:0] inv_scope;
@@ -447,15 +442,16 @@ always_comb begin
 	x_pa = f1_pc; x_cm = 2'b00; x_upa = 2'b00;
 	tt0 = f1_tt0;
 	tt1 = f1_tt1;
-	if (translate) begin
+	if (translate && !(tt0 || tt1)) begin
 		x_pa = fetch_pa;
 		x_flt = fetch_fault;
 		x_ok = !fetch_fault;
 		x_cm = 2'b10;
 	end else if (tt0 || tt1) begin
-		x_ok  = 1'b1;
+		x_flt = !f1_s && (tt0 ? itt0[3] : itt1[3]);
+		x_ok  = !x_flt;
 		x_cm  = tt0 ? itt0[6:5] : itt1[6:5];
-		x_upa = tt0 ? itt0[9:8] : itt1[9:8];
+		// ACR bits 9:8 are reserved.
 	end
 	else if (!f1_tce) begin
 		// the default translation: the TCR's DCI and DUI (MC68060UM 4.1.2)
@@ -485,7 +481,7 @@ always_comb begin
 	// -- an old tag of zero matches any address below $1000 --; that way is
 	// no hit here: the line just filled is the line buffer's, x_lb)
 	for (int i = 3; i >= 0; i--) begin
-		x_mj[i] = ivf_q[i] && !(cw_q && cw_set_q == f1_pc[11:4] && cw_way_q == 2'(i)) &&
+		x_mj[i] = ivf_q[i] && !(cw_q && cw_set_q == f1_pc[IS+3:4] && cw_way_q == 2'(i)) &&
 		          (use_t ? (ct[i][19:0] == tg) : (ct[i][19:0] == f1_pc[31:12]));
 		if (x_mj[i]) begin x_hit = 1'b1; x_way = 2'(i); end
 	end
@@ -523,7 +519,7 @@ wire fill_forward = st == S_FILL && busy && b_rvalid && !b_err && !b_rtci &&
 wire       f0_go    = (st == S_RUN) && !odd && !stop && !redir_any &&
                       !iatc_flush_page && !inv_busy && !sn_inv && room;
 
-assign c_raddr = inv_busy ? inv_i[7:0] : lookup_pc[11:4];
+assign c_raddr = inv_busy ? inv_i[IS-1:0] : lookup_pc[IS+3:4];
 
 //--------------------------------------------------------------------------
 // BIU request
@@ -559,7 +555,7 @@ always_ff @(posedge clk) begin
 	logic        frw;              // the return stack's write (below)
 	logic  [2:0] frwa;
 	logic [30:0] frwd;
-	logic  [7:0] iw_set;           // the valid RAMs' write (below)
+	logic  [IS-1:0] iw_set;           // the valid RAMs' write (below)
 	logic  [3:0] iw_m;
 	logic        iw_v;
 	frw = 1'b0; frwa = '0; frwd = '0;
@@ -703,8 +699,8 @@ always_ff @(posedge clk) begin
 			f1_btok <= bt_room;
 			f1_pc  <= lookup_pc;
 			f1_s   <= smode;
-			f1_tt0 <= ttr_hit(itt0, lookup_pc, smode);
-			f1_tt1 <= ttr_hit(itt1, lookup_pc, smode);
+			f1_tt0 <= cf_acr_hit(itt0, lookup_pc, smode);
+			f1_tt1 <= cf_acr_hit(itt1, lookup_pc, smode);
 			f1_tce <= tc_e;
 			f1_dem <= fnew;
 			begin
@@ -783,7 +779,7 @@ always_ff @(posedge clk) begin
 				// ATC fault: the long word's words carry it
 				f2_n <= f1_pc[1] ? 2'd1 : 2'd2;
 				for (int i = 0; i < 2; i++) f2_w[i] <= 16'd0;
-				f2_f <= 1'b1; f2_d <= f1_dem; f2_a <= fetch_miss;
+				f2_f <= 1'b1; f2_d <= f1_dem; f2_a <= fetch_miss && !(f1_tt0 || f1_tt1);
 				st   <= S_HALT;
 			end
 			else if (x_cach) begin
@@ -848,10 +844,10 @@ always_ff @(posedge clk) begin
 				stale <= 1'b0;
 				if (m_alloc && !(b_rvalid && b_rtci)) begin
 					c_we    <= 1'b1;
-					c_waddr <= m_pa[11:4];
+					c_waddr <= m_pa[IS+3:4];
 					c_wway  <= m_way;
 					c_wtag  <= m_pa[31:12];
-					iw_set = m_pa[11:4]; iw_m[m_way] = 1'b1; iw_v = 1'b1;
+					iw_set = m_pa[IS+3:4]; iw_m[m_way] = 1'b1; iw_v = 1'b1;
 					if (ivo_q == 4'hF) rr <= rr + 2'd1;     // (ivo_ra: m_pa's set)
 				end
 				lb_pa <= m_pa[31:4];
@@ -1002,8 +998,8 @@ always_ff @(posedge clk) begin
 				f1_pc <= redir_pc;
 				f1_s <= smode;
 				f1_dem <= 1;
-				f1_tt0 <= ttr_hit(itt0, redir_pc, smode);
-				f1_tt1 <= ttr_hit(itt1, redir_pc, smode);
+				f1_tt0 <= cf_acr_hit(itt0, redir_pc, smode);
+				f1_tt1 <= cf_acr_hit(itt1, redir_pc, smode);
 				f1_tce <= 0;
 				fpc <= {redir_pc[31:2],2'b00} + 4;
 				fnew <= 0;
@@ -1030,20 +1026,20 @@ always_ff @(posedge clk) begin
 				sn_ihit   <= !ic_inv;
 				inv_busy  <= 1'b1;
 				inv_ph    <= 1'b0;
-				inv_i     <= 9'd0;
+				inv_i     <= '0;
 			end
 			else begin
 				inv_busy <= 1'b1;
 				inv_ph   <= 1'b0;
 				inv_i    <= (!ic_inv || ic_inv_scope == 2'd1) ?
-				            {1'b0, (ic_inv ? ic_inv_pa[11:4] : sn_inv_pa[11:4])} : 9'd0;
+				            {1'b0, (ic_inv ? ic_inv_pa[IS+3:4] : sn_inv_pa[IS+3:4])} : '0;
 			end
 		end
 		if (inv_busy) begin
 			// this cycle reads set inv_i; the previous set's tags compare
 			if (inv_ph) begin
-				logic [7:0] s;
-				s = (inv_scope == 2'd1) ? inv_pa[11:4] : 8'(inv_i - 9'd1);
+				logic [IS-1:0] s;
+				s = (inv_scope == 2'd1) ? inv_pa[IS+3:4] : IS'(inv_i - 1'b1);
 				for (int w = 0; w < 4; w++) begin
 					logic m;
 					if (inv_scope == 2'd3)
@@ -1069,8 +1065,8 @@ always_ff @(posedge clk) begin
 				end
 			end
 			else begin
-				inv_i <= inv_i + 9'd1;
-				if (inv_i == 9'd256) begin
+				inv_i <= inv_i + 1'b1;
+				if (inv_i[IS]) begin
 					inv_busy    <= 1'b0;
 					ic_inv_done <= !inv_sn && !inv_rst;
 					sn_inv_done <= inv_sn;
@@ -1099,15 +1095,15 @@ always_ff @(posedge clk) begin
 end
 
 // the valid copies' reads: F1's set; the invalidation's, else the fill's
-wire [7:0] inv_s = (inv_scope == 2'd1) ? inv_pa[11:4] : 8'(inv_i - 9'd1);
-always_comb ivo_ra = inv_busy ? inv_s : m_pa[11:4];
-assign ivf_q = ivf[f1_pc[11:4]];
+wire [IS-1:0] inv_s = (inv_scope == 2'd1) ? inv_pa[IS+3:4] : IS'(inv_i - 1'b1);
+always_comb ivo_ra = inv_busy ? inv_s : m_pa[IS+3:4];
+assign ivf_q = ivf[f1_pc[IS+3:4]];
 assign ivo_q = ivo[ivo_ra];
-initial for (int i = 0; i < 256; i++) begin ivf[i] = 4'd0; ivo[i] = 4'd0; end
+initial for (int i = 0; i < (1<<IS); i++) begin ivf[i] = 4'd0; ivo[i] = 4'd0; end
 // synthesis translate_off
 always_ff @(posedge clk)
-	if (nreset && !inv_rst && (ivf_q != iv[f1_pc[11:4]] || ivo_q != iv[ivo_ra])) begin
-		$display("FAIL: fetch: valid RAM %b/%b, model %b/%b", ivf_q, ivo_q, iv[f1_pc[11:4]], iv[ivo_ra]);
+	if (nreset && !inv_rst && (ivf_q != iv[f1_pc[IS+3:4]] || ivo_q != iv[ivo_ra])) begin
+		$display("FAIL: fetch: valid RAM %b/%b, model %b/%b", ivf_q, ivo_q, iv[f1_pc[IS+3:4]], iv[ivo_ra]);
 		$finish;
 	end
 // synthesis translate_on
